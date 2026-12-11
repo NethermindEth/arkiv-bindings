@@ -113,28 +113,42 @@ public static unsafe class ArkivNative
 
     /// <summary>Chooses the library: the file at <paramref name="path"/>, or, when null, the one <see cref="ResolveLibraryPath"/> finds.</summary>
     /// <remarks>
-    /// The library is chosen once, by the first <see cref="Configure"/> that succeeds or, without one, by the first call
-    /// into the library, which then chooses as <c>Configure(null)</c> does. Call it before the first call into the
-    /// library: afterwards it can only repeat the choice made, which does nothing (the same file, or null when the choice
-    /// was left to the search), and any other choice is refused without changing anything.
+    /// The library is chosen once, by the first <see cref="Configure"/> that succeeds or, without one, by the first
+    /// call into the library, which then chooses as <c>Configure(null)</c> does. Call it before the first call into the
+    /// library.
     /// <para>
-    /// A relative path, a bare file name included, is made absolute against the working directory once, and that file is
-    /// the one checked, kept and loaded. A chosen file that cannot be loaded fails with its path and the loader's reason:
-    /// no search, which would load whatever library of that name it finds, is tried in its place. Without a chosen file
-    /// (null, and no library where <see cref="ResolveLibraryPath"/> looks) the operating system's loader searches for the
-    /// library's file name, and then the package's own library is loaded from <c>runtimes/&lt;rid&gt;/native</c> beside
-    /// this assembly.
+    /// A <paramref name="path"/> is checked first, whatever was chosen before: a relative one, a bare file name
+    /// included, is made absolute against the working directory once, and there must be a file there, so a repeat of a
+    /// file removed since fails as another missing file does. Once the library is chosen, a call that repeats the
+    /// choice does nothing and any other is refused, without changing anything. A repeat is null when the choice was
+    /// left to the search (by <c>Configure(null)</c> or by a first call), or the file recorded as the choice: the path
+    /// configured, or the file the search found where <see cref="ResolveLibraryPath"/> looks. A file the operating
+    /// system's loader found and the package's own library are not recorded, so naming either is refused like any other
+    /// file.
     /// </para>
     /// <para>
-    /// The bindings load the library with the operating system's loader themselves, by file, and take its functions
-    /// from the loaded module, so no <c>DllImport</c> resolver of their assembly, no <c>LoadUnmanagedDll</c> of its load
-    /// context and no <c>ResolvingUnmanagedDll</c> handler is consulted or set: no code of the host's runs while the
-    /// library is chosen and loaded, and a host's own resolver for the bindings' assembly neither conflicts with this
-    /// nor changes which library they use.
+    /// The chosen file is the one kept and loaded. One that cannot be loaded fails with its path and the loader's
+    /// reason: no search, which would load whatever library of that name it finds, is tried in its place. Without a
+    /// chosen file (null, and no library where <see cref="ResolveLibraryPath"/> looks) the operating system's loader
+    /// searches for the library's file name, and then the package's own library is loaded from
+    /// <c>runtimes/&lt;rid&gt;/native</c> beside this assembly, or in the application's base directory when the
+    /// assembly has no file of its own (bundled in a single-file application).
+    /// </para>
+    /// <para>
+    /// The bindings load the library by file with the operating system's loader and take its functions from the loaded
+    /// module, so no <c>DllImport</c> resolver of their assembly, no <c>LoadUnmanagedDll</c> of its load context and no
+    /// <c>ResolvingUnmanagedDll</c> handler is consulted or set: a host's own resolver for the bindings' assembly
+    /// neither conflicts with this nor changes which library they use. The bindings hold their lock while the library
+    /// loads and its version is checked, so the library's own initialization, that of the libraries it depends on, and
+    /// its <c>arkiv_abi_version</c> run under it: they must not call into the bindings.
     /// </para>
     /// </remarks>
-    /// <exception cref="FileNotFoundException">There is no file at <paramref name="path"/>: nothing changes.</exception>
-    /// <exception cref="InvalidOperationException">Another library is already chosen: nothing changes.</exception>
+    /// <exception cref="FileNotFoundException">
+    /// There is no file at <paramref name="path"/>, whatever was chosen before: nothing changes.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// The library is already chosen and <paramref name="path"/> does not repeat the choice: nothing changes.
+    /// </exception>
     /// <exception cref="ArgumentException"><paramref name="path"/> is empty or not a valid path.</exception>
     public static void Configure(string? path)
     {
@@ -238,7 +252,10 @@ public static unsafe class ArkivNative
     /// <summary>
     /// Loads <paramref name="file"/>, or with none the library the operating system's loader finds by its file name, or
     /// else the package's own; <paramref name="library"/> names what was loaded. Every load is by file, through the
-    /// operating system's loader alone, so nothing of the host's runs during it.
+    /// operating system's loader alone, so none of the runtime's managed hooks for native libraries (an assembly's
+    /// <c>DllImport</c> resolver, a load context's <c>LoadUnmanagedDll</c> or <c>ResolvingUnmanagedDll</c>) is asked;
+    /// the loader runs the library's own initialization, and that of the libraries it depends on, under the bindings'
+    /// lock.
     /// </summary>
     private static nint LoadModule(string? file, out string library)
     {

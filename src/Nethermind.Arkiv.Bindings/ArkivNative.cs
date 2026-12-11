@@ -47,8 +47,10 @@ public sealed class ArkivNativeException(ArkivStatus status, string message) : E
 /// The C ABI of <c>libarkiv_ffi</c> (<c>native/arkiv-ffi</c>): Arkiv's own executor and GolemDB store, built from the
 /// Arkiv release this package's version names. A call that returns a status copies the library's output buffer out and
 /// gives it back to the library before it returns, so nothing native outlives it; a status other than
-/// <see cref="ArkivStatus.Ok"/> throws <see cref="ArkivNativeException"/>. Loading the library, choosing it and checking
-/// arguments fail with exceptions of their own, which each member names.
+/// <see cref="ArkivStatus.Ok"/> throws <see cref="ArkivNativeException"/>. Loading and checking the library fail with
+/// the exceptions <see cref="Open"/> lists, which any call into the library can meet, the first one and every one after
+/// a library was refused; choosing it fails with those <see cref="Configure"/> lists; and a member that checks its
+/// arguments lists what it throws for them.
 /// </summary>
 /// <remarks>
 /// Integers in the byte layouts below are little-endian unless stated otherwise.
@@ -66,12 +68,15 @@ public sealed class ArkivNativeException(ArkivStatus status, string message) : E
 /// aborted.
 /// </para>
 /// <para>
-/// A commit or a hold (<see cref="ExecuteBlock"/> with <see cref="ArkivApply.Commit"/> or <see cref="ArkivApply.Hold"/>)
-/// and <see cref="Adopt"/> must not run concurrently with any other call on the same chain: they move the head that
-/// reads and executions run against. The calls on one build session must be ordered with its <see cref="BuildFinish"/>
-/// or <see cref="BuildAbort"/>: a finish while a <see cref="BuildApply"/> or <see cref="BuildReportAccounts"/> on the
-/// same session is still running fails with <see cref="ArkivStatus.BadInput"/> and ends the session. Everything else may
-/// run concurrently, dry runs and builds of the same block included.
+/// A commit or a hold (<see cref="ExecuteBlock"/> with <see cref="ArkivApply.Commit"/> or
+/// <see cref="ArkivApply.Hold"/>) and <see cref="Adopt"/> must not run concurrently with any other call on the same
+/// chain: they move the head that reads and executions run against. The calls on one build session must be ordered with
+/// its <see cref="BuildFinish"/> or <see cref="BuildAbort"/>. A finish that overlaps a <see cref="BuildApply"/> or
+/// <see cref="BuildReportAccounts"/> on the same session fails with <see cref="ArkivStatus.BadInput"/> if that call
+/// still holds the session in the library, but can succeed if the call has already let go of it and is only returning
+/// its result; either way the finish ends the session, so a failed one ends the build without a result, and any later
+/// call on the session but <see cref="BuildAbort"/>, which ignores it, fails with <see cref="ArkivStatus.BadInput"/>.
+/// Everything else may run concurrently, dry runs and builds of the same block included.
 /// </para>
 /// </remarks>
 public static unsafe class ArkivNative

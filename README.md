@@ -15,7 +15,7 @@ P/Invoke layer and ships the built library for each platform.
 | --- | --- |
 | `native/arkiv-ffi` | The native library: open a chain over a GolemDB store, execute and commit blocks (or hold them uncommitted until adopted), `eth_call` and `arkiv_*` RPC at the head, build blocks, list a store's accounts |
 | `src/Nethermind.Arkiv.Bindings` | `ArkivNative`: the C ABI for .NET; the package, with `runtimes/<rid>/native/libarkiv_ffi.*` |
-| `src/Nethermind.Arkiv.Bindings.Tests` | Rabdi's genesis and blocks 1-700 executed through the bindings to their headers' state roots |
+| `src/Nethermind.Arkiv.Bindings.Tests` | Rabdi's genesis and blocks 1-700 executed through the bindings to their headers' state roots, built and called; the ABI version check and where the library is loaded from |
 
 How the store differs from an arkiv-reth node's: the state, and so every state root, is the same; the block rows
 arkiv-reth appends to each commit (header, transactions, receipts, outside the state root) are not written, since the
@@ -29,7 +29,14 @@ with `ArkivApply.Hold` instead: it is sealed (its root and the accounts and enti
 committed, and `ArkivNative.Adopt` commits it later, typically when its child arrives. A sibling at the same height
 executes over the same head meanwhile, and whichever is adopted commits while the other leaves no trace.
 
-Platforms: linux-x64, linux-arm64, osx-arm64, osx-x64; win-x64 and win-arm64 are experimental (packed when they build).
+The library has an ABI version (`arkiv_abi_version`, now 3) for its calls, wire formats and statuses; the bindings'
+`ArkivNative.AbiVersion` is the one they are written for. The first `ArkivNative.Open` refuses a library of another
+version, or one without the export, before any store opens, naming the library and the version needed. A host chooses
+the library with `ArkivNative.Configure` before the first call: a path, or with none the first library beside the
+bindings' assembly, in the application's base directory or beside the executable. Otherwise the runtime's search
+loads it, and failing that the package's own `runtimes/<rid>/native`.
+
+Platforms: linux-x64, linux-arm64, osx-arm64, osx-x64. Not Windows: Arkiv's reth fork does not build there.
 
 ## Build and test
 

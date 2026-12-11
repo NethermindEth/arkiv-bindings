@@ -125,11 +125,13 @@ public static unsafe class ArkivNative
     /// A <paramref name="path"/> is checked first, whatever was chosen before: a relative one, a bare file name
     /// included, is made absolute against the working directory once, and there must be a file there, so a repeat of a
     /// file removed since fails as another missing file does. Once the library is chosen, a call that repeats the
-    /// choice does nothing and any other is refused, without changing anything. A repeat is null when the choice was
-    /// left to the search (by <c>Configure(null)</c> or by a first call), or the file recorded as the choice: the path
-    /// configured, or the file the search found where <see cref="ResolveLibraryPath"/> looks. A file the operating
-    /// system's loader found and the package's own library are not recorded, so naming either is refused like any other
-    /// file.
+    /// choice does nothing and any other is refused, without changing anything. Null repeats a choice left to the
+    /// search (by <c>Configure(null)</c> or by a first call). A path repeats the choice when its absolute path equals,
+    /// as a string, the path recorded: the absolute path configured, or the path of the file the search found where
+    /// <see cref="ResolveLibraryPath"/> looks, as the search formed it, relative if it was found in a relative
+    /// directory the host listed, and then no path repeats it. Another path to the same file, such as a link, does not
+    /// repeat the choice. A file the operating system's loader found, or the package's own library loaded as the last
+    /// resort, leaves no path recorded, so naming it is refused.
     /// </para>
     /// <para>
     /// The chosen file is the one kept and loaded. One that cannot be loaded fails with its path and the loader's

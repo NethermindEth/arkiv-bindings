@@ -49,7 +49,7 @@ jobs:
       - name: Set up .NET
         uses: actions/setup-dotnet@v6
 
-      # On failure cargo's errors become an annotation, which anyone can read; job logs need admin rights.
+      # On failure cargo's errors are also reported as a job annotation.
       - name: Native tests
         working-directory: native/arkiv-ffi
         run: |

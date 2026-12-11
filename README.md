@@ -34,9 +34,11 @@ The library has an ABI version (`arkiv_abi_version`, now 3) for its calls, wire 
 and takes every function from that one module: a library of another version, or one without the export, is refused
 before any of its other functions runs (so before `Open` or `StoreAccounts` touches a store), naming the library and
 the version needed. The library is chosen once, by `ArkivNative.Configure` before the first call or else by the first
-call: a path, or with none the first library beside the bindings' assembly, in the application's base directory or
-beside the executable; with none there, the runtime's search, and failing that the package's own
-`runtimes/<rid>/native`. A later `Configure` naming another library is refused.
+call: a path, or with none the first library beside the bindings' assembly, in the application's base directory, beside
+the executable or in the directories the host lists for native libraries; with none there, the operating system
+loader's search, and failing that the package's own `runtimes/<rid>/native`. A later `Configure` naming another
+library is refused. The bindings load the library by file with the operating system's loader, so no `DllImport`
+resolver or load-context handler of the host's is asked for it or runs while it loads.
 
 Platforms: linux-x64, linux-arm64, osx-arm64, osx-x64. Not Windows: Arkiv's reth fork does not build there.
 

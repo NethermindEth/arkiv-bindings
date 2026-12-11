@@ -20,8 +20,9 @@ namespace Nethermind.Arkiv.Native.Test;
 /// they found. They refuse a configured library path with no file there too, and report a configured library that cannot
 /// be loaded with the loader's reason. The library is chosen once, so every call goes to one module: a later
 /// <see cref="ArkivNative.Configure"/> naming another library is refused, before or after the first call, and racing it
-/// with the first call ends one way or the other, never both. Each case that configures or loads the library runs in a
-/// load context of its own, so that this process's stays unconfigured.
+/// with the first call ends one way or the other, never both. The library is loaded by file, so the load context the
+/// bindings run in is not asked for it. Each case that configures or loads the library runs in a load context of its
+/// own, so that this process's stays unconfigured.
 /// </summary>
 [TestFixture]
 [NonParallelizable]
@@ -81,8 +82,8 @@ public sealed class ArkivNativeLoaderTests
 
     /// <summary>
     /// A configured path with no file there is refused when the bindings are configured, before any store opens, and the
-    /// path is not kept: the runtime's own search would otherwise load another library of that name. A later
-    /// configuration naming a file is then the one that counts.
+    /// path is not kept: a search would otherwise load another library of that name. A later configuration naming a file
+    /// is then the one that counts.
     /// </summary>
     [Test]
     public void Refuses_a_configured_library_path_with_no_file()
@@ -113,9 +114,9 @@ public sealed class ArkivNativeLoaderTests
 
     /// <summary>
     /// A configured library the loader cannot load fails with its path and the loader's reason before a store opens, and
-    /// neither the runtime's own search nor the package's library is tried in its place, though both would find a
-    /// compatible copy: a file that is no library, and one gone after the bindings were configured. The reason is there
-    /// also for the first failed load in the process, from which the runtime leaves it out.
+    /// neither a search nor the package's library, a compatible copy, is tried in its place: a file that is no library,
+    /// and one gone after the bindings were configured. The reason is there also for the first failed load in the
+    /// process, from which the runtime leaves it out.
     /// </summary>
     [TestCase(false, "file too short")]
     [TestCase(true, "No such file or directory")]
@@ -501,6 +502,63 @@ public sealed class ArkivNativeLoaderTests
     }
 
     /// <summary>
+    /// The bindings load the library with the operating system's loader, by file, so the load context they run in is not
+    /// asked for it: neither its <c>LoadUnmanagedDll</c> nor a <c>ResolvingUnmanagedDll</c> handler, while the first
+    /// call, with nothing configured and no library where <c>Configure(null)</c> looks, has the operating system's loader
+    /// search (it finds none here) and then loads the package's library beside the bindings. No code of the host's runs
+    /// while the bindings choose and load the library.
+    /// </summary>
+    [Test]
+    public void The_load_context_is_not_asked_for_the_library()
+    {
+        string root = NewDirectory();
+        string directory = Directory.CreateDirectory(Path.Combine(root, "bindings")).FullName;
+        string assembly = Path.Combine(directory, Path.GetFileName(typeof(ArkivNative).Assembly.Location));
+        File.Copy(typeof(ArkivNative).Assembly.Location, assembly);
+        string packaged = Path.Combine(Directory.CreateDirectory(Path.Combine(directory, "runtimes", Rid, "native")).FullName, ArkivNative.LibraryFileName);
+        File.CreateSymbolicLink(packaged, PackagedLibrary);
+        AskingContext context = new();
+        int handlers = 0;
+        context.ResolvingUnmanagedDll += (_, _) =>
+        {
+            Interlocked.Increment(ref handlers);
+            return IntPtr.Zero;
+        };
+        try
+        {
+            Type native = Bindings(context, assembly);
+            ulong handle = BitConverter.ToUInt64((byte[])Call(native, nameof(ArkivNative.Open), ArkivNativeTests.Genesis, null)!);
+            Call(native, nameof(ArkivNative.Close), handle);
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(native.GetField("_loaded", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null), Is.EqualTo(packaged),
+                    "the package's library beside the bindings");
+                Assert.That(context.Asked, Is.Zero, "LoadUnmanagedDll was not asked");
+                Assert.That(handlers, Is.Zero, "no ResolvingUnmanagedDll handler was asked");
+            }
+        }
+        finally
+        {
+            context.Unload();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>A collectible load context that counts the native libraries it is asked for, and loads none.</summary>
+    private sealed class AskingContext() : AssemblyLoadContext($"arkiv-loader-{Guid.NewGuid():N}", isCollectible: true)
+    {
+        private int _asked;
+
+        public int Asked => Volatile.Read(ref _asked);
+
+        protected override IntPtr LoadUnmanagedDll(string unmanagedDllName)
+        {
+            Interlocked.Increment(ref _asked);
+            return IntPtr.Zero;
+        }
+    }
+
+    /// <summary>
     /// An older library: of the previous ABI (<c>ARKIV_PREVIOUS_LIBRARY</c>, skipped without it) or without the version
     /// export (<see cref="LegacyLibrary"/>).
     /// </summary>
@@ -526,7 +584,7 @@ public sealed class ArkivNativeLoaderTests
     }
 
     /// <summary>Calls the static method <paramref name="name"/> of the bindings' instance <paramref name="native"/>, throwing what it throws.</summary>
-    private static object? Call(Type native, string name, params object?[] arguments)
+    internal static object? Call(Type native, string name, params object?[] arguments)
     {
         try
         {
@@ -566,14 +624,14 @@ public sealed class ArkivNativeLoaderTests
         }
     }
 
-    private static AssemblyLoadContext NewContext() => new($"arkiv-loader-{Guid.NewGuid():N}", isCollectible: true);
+    internal static AssemblyLoadContext NewContext() => new($"arkiv-loader-{Guid.NewGuid():N}", isCollectible: true);
 
     /// <summary>The bindings' assembly loaded from <paramref name="location"/> into <paramref name="context"/>: its native interop type.</summary>
-    private static Type Bindings(AssemblyLoadContext context, string location) =>
+    internal static Type Bindings(AssemblyLoadContext context, string location) =>
         context.LoadFromAssemblyPath(location).GetType(typeof(ArkivNative).FullName!, throwOnError: true)!;
 
     /// <summary>The library the bindings' instance <paramref name="native"/> is configured to load.</summary>
     private static object? LibraryPath(Type native) => native.GetField("_libraryPath", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null);
 
-    private static string NewDirectory() => Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"arkiv-loader-{Guid.NewGuid():N}")).FullName;
+    internal static string NewDirectory() => Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"arkiv-loader-{Guid.NewGuid():N}")).FullName;
 }

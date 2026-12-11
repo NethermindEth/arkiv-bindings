@@ -2,8 +2,7 @@ name: Build libarkiv_ffi
 
 # Builds native/arkiv-ffi for every packaged platform and, on request, opens a pull request committing the binaries
 # under src/Nethermind.Arkiv.Bindings/runtimes (Git LFS) together with the tree hash of the source they were built
-# from, which the publish job checks. Windows is experimental: a failed Windows build does not stop the others, and
-# its binaries are committed only when it builds.
+# from, which the publish job checks. There is no Windows build: Arkiv's reth fork does not build there.
 
 on:
   workflow_dispatch:
@@ -38,10 +37,8 @@ jobs:
           - { rid: linux-arm64, os: ubuntu-22.04-arm, file: libarkiv_ffi.so }
           - { rid: osx-arm64, os: macos-latest, file: libarkiv_ffi.dylib }
           - { rid: osx-x64, os: macos-26-intel, file: libarkiv_ffi.dylib }
-          - { rid: win-x64, os: windows-2022, file: arkiv_ffi.dll, experimental: true }
-          - { rid: win-arm64, os: windows-11-arm, file: arkiv_ffi.dll, experimental: true }
+          # No Windows: Arkiv's reth fork (custom-golemdb-v2.7.0-v1.0.0) does not build there.
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.experimental || false }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:

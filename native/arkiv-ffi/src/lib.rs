@@ -25,7 +25,7 @@ use arkiv_interfaces::gas::OpCost;
 use arkiv_interfaces::store::{CommitId, ReadTarget, Store, StoreExt};
 use arkiv_reth_chainspec::{ArkivChainSpec, ArkivChainSpecParser};
 use arkiv_reth_executor::{ARKIV_ADDRESS, ArkivEvmFactory};
-use arkiv_reth_statemanager::{BlockSeals, ExecutionKey, GenesisAccount, GolemAccounts, HostStore, seed_genesis};
+use arkiv_reth_statemanager::{BlockSeals, GenesisAccount, GolemAccounts, HostStore, seed_genesis};
 use arkiv_rpc_types::entity::{Projection, entity_data_from};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_ethereum::chainspec::EthChainSpec;
@@ -37,7 +37,7 @@ use reth_ethereum::evm::revm::state::{AccountInfo, Bytecode};
 use reth_ethereum::primitives::{Recovered, SealedBlock};
 use reth_ethereum::{Block, TransactionSigned};
 use reth_evm::ConfigureEvm;
-use reth_evm::execute::BlockExecutor;
+use reth_evm::execute::{BlockExecutionError, BlockExecutor};
 
 pub mod build;
 mod sealed;
@@ -45,6 +45,10 @@ pub mod store;
 mod rpc;
 pub mod wire;
 
+#[cfg(test)]
+mod manifest_tests;
+#[cfg(test)]
+mod status_tests;
 #[cfg(test)]
 mod tests;
 
@@ -56,7 +60,8 @@ pub enum Status {
     /// The block executed, but to a state root other than the one its header carries. Nothing was committed;
     /// the buffer holds the root execution reached.
     StateRootMismatch = 1,
-    /// The block is invalid: a transaction was refused or execution failed. Nothing was committed.
+    /// The block is invalid: it does not decode as a block, a transaction was refused or execution failed. Nothing
+    /// was committed.
     InvalidBlock = 2,
     /// The block's parent is not the store's head, so it cannot run on it: GolemDB has no rewind.
     NotOnHead = 3,
@@ -158,11 +163,18 @@ impl Node {
     /// The head: the store's head commit number, the latest block applied (the block that commit is tagged with,
     /// or an unchanged block applied since) and the state root.
     pub fn head(&self) -> eyre::Result<(u64, B256, B256)> {
+        let (commit, latest, root, _) = self.head_and_tag()?;
+        Ok((commit, latest, root))
+    }
+
+    /// [`Node::head`], and the block the head commit itself is tagged with: what the store's files hold, and so what
+    /// a copy of them reopens at. Unchanged blocks are kept in memory only, so after one this is older than the latest.
+    pub fn head_and_tag(&self) -> eyre::Result<(u64, B256, B256, B256)> {
         let head = self.store.head();
-        let tag = self.store.tag_of(head).map_err(|e| eyre::eyre!("tag_of: {e:?}"))?.unwrap_or_default();
+        let tag = B256::from(self.store.tag_of(head).map_err(|e| eyre::eyre!("tag_of: {e:?}"))?.unwrap_or_default());
         let root = self.store.commit_hash(head).map_err(|e| eyre::eyre!("commit_hash: {e:?}"))?;
-        let latest = self.unchanged_blocks.lock().expect("unchanged blocks poisoned").last().copied().unwrap_or(B256::from(tag));
-        Ok((head.0, latest, B256::from(root)))
+        let latest = self.unchanged_blocks.lock().expect("unchanged blocks poisoned").last().copied().unwrap_or(tag);
+        Ok((head.0, latest, B256::from(root), tag))
     }
 
     /// Execute `block` on the store's head and, when the root it reaches is the header's, apply it as `apply` says.
@@ -195,17 +207,18 @@ impl Node {
             sealed.body().transactions.iter().zip(&senders).map(|(tx, sender)| Recovered::new_unchecked(tx.clone(), *sender)).collect();
 
         // A dry run seals into a registry of its own: its branch goes with it, and no other execution's seal does.
-        let (seals, evm_config) = if apply == Apply::DryRun {
-            let seals = Arc::new(BlockSeals::new());
-            let config = EthEvmConfig::new_with_evm_factory(self.spec.clone(), ArkivEvmFactory::new(self.store.clone(), seals.clone(), OpCost::FromStore));
-            (seals, config)
+        let evm_config = if apply == Apply::DryRun {
+            EthEvmConfig::new_with_evm_factory(self.spec.clone(), ArkivEvmFactory::new(self.store.clone(), Arc::new(BlockSeals::new()), OpCost::FromStore))
         } else {
-            (self.seals.clone(), self.evm_config.clone())
+            self.evm_config.clone()
         };
         sealed::clear_last_sealed();
         let mut state = State::builder().with_database(self.genesis_db.clone()).with_bundle_update().build();
         let execution = {
-            let mut executor = evm_config.executor_for_block(&mut state, &sealed).map_err(|e| (Status::InvalidBlock, format!("{e}")))?;
+            let mut executor = match evm_config.executor_for_block(&mut state, &sealed) {
+                Ok(executor) => executor,
+                Err(error) => match error {},
+            };
             let run = (|| {
                 executor.apply_pre_execution_changes()?;
                 for tx in &recovered {
@@ -219,13 +232,19 @@ impl Node {
                     let _ = reth_ethereum::evm::primitives::Evm::finish(evm);
                     result
                 }
-                Err(e) => return Err((Status::InvalidBlock, format!("{e}"))),
+                Err(error) => return Err(block_execution_error(error)),
             }
         };
 
-        let key = ExecutionKey::new(height, recovered.iter().map(|tx| (tx.signer().into_array(), alloy_consensus::Transaction::nonce(tx.inner()))).collect());
-        // No seal: nothing was charged, so the state is unchanged. arkiv-reth takes the header's root as it is.
-        let sealed_root = seals.root_of(&key).map(B256::from);
+        // The block's state is the branch this execution sealed, as this thread saw it seal (`sealed.rs`). The registry
+        // is not asked: the executor logs a failed seal and goes on, and an earlier candidate with the same senders and
+        // nonces at this height would still answer for the block's execution key. Arkiv charges every transaction it
+        // executes, so only a block without one seals nothing; arkiv-reth then takes the header's root as it is.
+        let fresh = sealed::last_sealed();
+        if fresh.is_none() && !recovered.is_empty() {
+            return Err((Status::Internal, format!("block {height}: its execution sealed no state")));
+        }
+        let sealed_root = fresh.map(|(_, root)| B256::from(root));
         let root = sealed_root.unwrap_or(expected_root);
         let mut result = wire::BlockResult {
             state_root: root,
@@ -244,28 +263,11 @@ impl Node {
         }
 
         // Where the block's state is read: its sealed branch, or the head it left unchanged.
-        let target = match sealed_root {
-            Some(root) => match sealed::last_sealed() {
-                Some((branch, branch_root)) if branch_root == root.0 => ReadTarget::Branch(branch),
-                _ => return Err((Status::Internal, format!("block {height} sealed, but not on this thread"))),
-            },
+        let target = match fresh {
+            Some((branch, _)) => ReadTarget::Branch(branch),
             None => ReadTarget::Commit(self.store.head()),
         };
-        // Every account the block wrote to: the executor mirrors each GolemDB balance and nonce write into reth's
-        // account diff, so the bundle names them. The values are read from the block's state, which is the only
-        // authority on them.
-        // Executed transactions sit in the state's transitions until merged; without this the bundle is empty
-        // and no account would be reported (reth merges the same way after executing a block).
-        state.merge_transitions(BundleRetention::PlainState);
-        let bundle = state.take_bundle();
-        let mut touched: Vec<Address> = bundle.state.keys().copied().collect();
-        touched.sort();
-        for address in touched {
-            let account = self.read_account(target, address).map_err(|e| (Status::Internal, format!("reading account {address} failed: {e}")))?;
-            if let Some((balance, nonce)) = account {
-                result.accounts.push(wire::Account { address, balance, nonce });
-            }
-        }
+        result.accounts = written_accounts(&self.store, target, &mut state)?;
         for entity_key in touched_entities(&sealed, &execution.receipts) {
             let snapshot = arkiv_interfaces::entity_records::read::<_, arkiv_reth_rpc::store_reads::ReadError>(&*self.store, target, entity_key.0)
                 .map_err(|e| (Status::Internal, format!("reading entity {entity_key} failed: {e}")))?
@@ -321,20 +323,6 @@ impl Node {
         Ok(())
     }
 
-    /// An account in `target`'s state: its balance and nonce, or `None` when there is no such Ethereum account.
-    fn read_account(&self, target: ReadTarget, address: Address) -> eyre::Result<Option<(U256, u64)>> {
-        let record = self.store.get(target, record_key(address.into_array()), None, None).map_err(|e| eyre::eyre!("{e:?}"))?.into_value();
-        let Some(record) = record else { return Ok(None) };
-        // As `GolemAccounts::account`: an account is a record with a balance or a nonce, either absent reading zero.
-        let balance = record.cell(CELL_BALANCE).map(|c| <[u8; 32]>::try_from(c.value.as_slice())).transpose();
-        let nonce = record.cell(CELL_NONCE).map(|c| <[u8; 8]>::try_from(c.value.as_slice())).transpose();
-        let (Ok(balance), Ok(nonce)) = (balance, nonce) else { eyre::bail!("malformed account record") };
-        if balance.is_none() && nonce.is_none() {
-            return Ok(None);
-        }
-        Ok(Some((balance.map_or(U256::ZERO, U256::from_be_bytes), nonce.map_or(0, u64::from_be_bytes))))
-    }
-
     /// The store's head commit.
     pub(crate) fn store_head(&self) -> CommitId {
         self.store.head()
@@ -357,10 +345,26 @@ impl Node {
         Ok(account.map(|a| (a.balance, a.nonce)))
     }
 
-    /// A call that commits nothing (`eth_call`, `eth_estimateGas`), executed by the Arkiv executor at the head.
+    /// A call that commits nothing (`eth_call`, `eth_estimateGas`), executed by the Arkiv executor at the committed
+    /// head. A request carrying a held hash is accepted only for that live held child over this head; the block fields
+    /// the call runs under, its number included, are the request's own, which may simulate others (a block override).
     pub fn call(&self, request: &wire::CallRequest) -> Result<wire::CallResult, (Status, String)> {
         use reth_ethereum::evm::primitives::Evm as _;
         use reth_ethereum::evm::revm::context::TxEnv;
+
+        if let Some(held_hash) = request.held_block_hash {
+            let (_, head_tag, _) = self.head().map_err(internal)?;
+            let held = self.held.lock().expect("held blocks poisoned");
+            let Some(block) = held.iter().find(|block| block.hash == held_hash) else {
+                return Err((Status::NotOnHead, format!("block {held_hash} is not held")));
+            };
+            if block.parent != head_tag {
+                return Err((
+                    Status::NotOnHead,
+                    format!("block {held_hash} is held over {}, not over {head_tag}", block.parent),
+                ));
+            }
+        }
 
         let mut header = self.spec.genesis_header().clone();
         header.number = request.block_number;
@@ -396,6 +400,48 @@ impl Node {
 
 pub(crate) fn internal(e: eyre::Report) -> (Status, String) {
     (Status::Internal, format!("{e:#}"))
+}
+
+fn block_execution_error(error: BlockExecutionError) -> (Status, String) {
+    let status = match &error {
+        BlockExecutionError::Validation(_) => Status::InvalidBlock,
+        BlockExecutionError::Internal(_) => Status::Internal,
+    };
+    (status, error.to_string())
+}
+
+/// Every account a block wrote to, with the values `target` (the block's own state) holds, in address order. The
+/// executor mirrors each GolemDB balance and nonce write into reth's account diff, so the bundle names them; the values
+/// are read from the block's state, which is the only authority on them.
+pub(crate) fn written_accounts(store: &HostStore, target: ReadTarget, state: &mut State<CacheDB<EmptyDB>>) -> Result<Vec<wire::Account>, (Status, String)> {
+    // Executed transactions sit in the state's transitions until merged; without this the bundle is empty and no
+    // account would be reported (reth merges the same way after executing a block).
+    state.merge_transitions(BundleRetention::PlainState);
+    let bundle = state.take_bundle();
+    let mut touched: Vec<Address> = bundle.state.keys().copied().collect();
+    touched.sort();
+    let mut accounts = Vec::new();
+    for address in touched {
+        let account = read_account(store, target, address).map_err(|e| (Status::Internal, format!("reading account {address} failed: {e}")))?;
+        if let Some((balance, nonce)) = account {
+            accounts.push(wire::Account { address, balance, nonce });
+        }
+    }
+    Ok(accounts)
+}
+
+/// An account in `target`'s state: its balance and nonce, or `None` when there is no such Ethereum account.
+fn read_account(store: &HostStore, target: ReadTarget, address: Address) -> eyre::Result<Option<(U256, u64)>> {
+    let record = store.get(target, record_key(address.into_array()), None, None).map_err(|e| eyre::eyre!("{e:?}"))?.into_value();
+    let Some(record) = record else { return Ok(None) };
+    // As `GolemAccounts::account`: an account is a record with a balance or a nonce, either absent reading zero.
+    let balance = record.cell(CELL_BALANCE).map(|c| <[u8; 32]>::try_from(c.value.as_slice())).transpose();
+    let nonce = record.cell(CELL_NONCE).map(|c| <[u8; 8]>::try_from(c.value.as_slice())).transpose();
+    let (Ok(balance), Ok(nonce)) = (balance, nonce) else { eyre::bail!("malformed account record") };
+    if balance.is_none() && nonce.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((balance.map_or(U256::ZERO, U256::from_be_bytes), nonce.map_or(0, u64::from_be_bytes))))
 }
 
 /// The entity keys a block touched: the subject of every entity event the Arkiv address logged, and every key a
@@ -542,6 +588,29 @@ fn guarded(out_ptr: *mut *mut u8, out_len: *mut usize, f: impl FnOnce() -> Resul
     }
 }
 
+/// The version of this library's C ABI and of the behaviour behind it: the exported calls, their arguments and wire
+/// formats, and what each status means. The host refuses a library whose version is not the one it was built for.
+///
+/// Version 1, the first: a block that does not decode is [`Status::InvalidBlock`]; a block that executed a transaction
+/// but sealed no state is [`Status::Internal`]; a build's apply skips only candidates Arkiv refuses
+/// ([`Status::InvalidBlock`]) and ends the build on a fatal executor failure; [`arkiv_call`] uses committed state under
+/// the environment of the block the host selects (a live held child reads its committed parent), apart from the block
+/// number it simulates. A library without this export may implement some of these, but the host cannot establish the
+/// whole contract from it.
+///
+/// Version 2: [`arkiv_head`] also returns the block the head commit is tagged with, after the root. It differs from the
+/// latest block after unchanged blocks, which are kept in memory only, and it is what a copy of the store reopens at.
+///
+/// Version 3: [`arkiv_build_report_accounts`] makes a build's [`arkiv_build_finish`] report the accounts the block
+/// wrote, as [`arkiv_execute_block`] does; a build not asked reports none, as before.
+pub const ABI_VERSION: u32 = 3;
+
+/// [`ABI_VERSION`].
+#[unsafe(no_mangle)]
+pub extern "C" fn arkiv_abi_version() -> u32 {
+    ABI_VERSION
+}
+
 /// Open a chain from its genesis file (with `config.arkiv.golemdb`) over the GolemDB store in `dir` — created
 /// and seeded with genesis when empty. An empty `dir` opens an in-memory store. On success `out_ptr` holds
 /// `handle (8 bytes LE) ‖ genesis root (32) ‖ genesis hash (32)`.
@@ -573,7 +642,12 @@ pub unsafe extern "C" fn arkiv_open(
     })
 }
 
-/// Close a chain. An unknown or already closed handle is ignored; a call still running on it finishes first.
+/// Close a chain: its handle leaves the registry; an unknown or already closed handle is ignored. The close waits for
+/// nothing. A call still running on the chain holds a reference of its own until it returns, and a build begun on it
+/// one until the build is finished or aborted; the store closes once the last of them ends. Nethermind's `ArkivChain`
+/// runs the calls of the builds it opens for block production under the lock it replaces and disposes the store under:
+/// disposal aborts the builds it tracks before it closes the chain, and a replacement closes the old handle under that
+/// lock and ends that handle's builds as the new store opens.
 #[unsafe(no_mangle)]
 pub extern "C" fn arkiv_close(handle: u64) {
     drop(remove(&NODES, handle));
@@ -588,7 +662,8 @@ pub unsafe extern "C" fn arkiv_free(ptr: *mut u8, len: usize) {
     }
 }
 
-/// The store's head: `commit (8 LE) ‖ block hash tag (32) ‖ root (32)`.
+/// The store's head: `commit (8 LE) ‖ latest block hash (32) ‖ root (32) ‖ the head commit's block hash tag (32)`
+/// ([`Node::head_and_tag`]).
 ///
 /// # Safety
 /// Out pointers valid.
@@ -596,17 +671,20 @@ pub unsafe extern "C" fn arkiv_free(ptr: *mut u8, len: usize) {
 pub unsafe extern "C" fn arkiv_head(handle: u64, out_ptr: *mut *mut u8, out_len: *mut usize) -> i32 {
     guarded(out_ptr, out_len, || {
         let node = lookup(&NODES, handle)?;
-        let (commit, tag, root) = node.head().map_err(internal)?;
-        let mut out = commit.to_le_bytes().to_vec();
-        out.extend_from_slice(tag.as_slice());
+        let (commit, latest, root, tag) = node.head_and_tag().map_err(internal)?;
+        let mut out = Vec::with_capacity(8 + 3 * 32);
+        out.extend_from_slice(&commit.to_le_bytes());
+        out.extend_from_slice(latest.as_slice());
         out.extend_from_slice(root.as_slice());
+        out.extend_from_slice(tag.as_slice());
         Ok(out)
     })
 }
 
 /// Execute an RLP block whose transactions were sent by `senders` (20 bytes each) and, when its state root matches,
 /// apply it as `apply` says: 0 a dry run, 1 commit, 2 hold for [`arkiv_adopt`] ([`Apply`]). The output is
-/// [`wire::BlockResult`]'s encoding, or for [`Status::StateRootMismatch`] the root reached.
+/// [`wire::BlockResult`]'s encoding, or for [`Status::StateRootMismatch`] the root reached. A block that does not
+/// decode is [`Status::InvalidBlock`]; a bad handle, sender list or mode is [`Status::BadInput`].
 ///
 /// # Safety
 /// Pointers valid for their lengths.
@@ -625,7 +703,6 @@ pub unsafe extern "C" fn arkiv_execute_block(
     let senders = unsafe { slice(senders, senders_len) };
     guarded(out_ptr, out_len, || {
         let node = lookup(&NODES, handle)?;
-        let block = Block::decode(&mut &block_rlp[..]).map_err(|e| (Status::BadInput, format!("block rlp: {e}")))?;
         if senders.len() % 20 != 0 {
             return Err((Status::BadInput, "senders are 20 bytes each".into()));
         }
@@ -636,6 +713,9 @@ pub unsafe extern "C" fn arkiv_execute_block(
             2 => Apply::Hold,
             other => return Err((Status::BadInput, format!("apply {other}: 0, 1 or 2"))),
         };
+        // A block Arkiv's executor cannot even decode (a field wider than its types, such as a fee cap above
+        // 2^128 - 1) is one arkiv-reth refuses as invalid, so it is invalid here too, not the host's mistake.
+        let block = Block::decode(&mut &block_rlp[..]).map_err(|e| (Status::InvalidBlock, format!("block rlp: {e}")))?;
         node.execute_block(block, senders, apply).map(|result| result.encode())
     })
 }
@@ -742,8 +822,11 @@ pub unsafe extern "C" fn arkiv_build_begin(handle: u64, header_rlp: *const u8, h
 }
 
 /// Apply one EIP-2718 transaction from `sender` (20 bytes) to an open build. Output: its receipt
-/// ([`wire::Receipt::encode_into`]), or with [`Status::InvalidBlock`] the reason Arkiv's executor refused it — the
-/// build goes on without it.
+/// ([`wire::Receipt::encode_into`]), or with [`Status::InvalidBlock`] the reason Arkiv's executor refused it (or could
+/// not decode it) — the build goes on without it. An error in the arguments (an unknown session, no sender) is reported
+/// before the request reaches any build; an open build stays open after a missing sender. Any other status from the
+/// build itself is fatal: the build
+/// is over (see [`build::BuildSession::apply`]). The host aborts the build on an error of its own.
 ///
 /// # Safety
 /// Pointers valid for their lengths.
@@ -755,15 +838,29 @@ pub unsafe extern "C" fn arkiv_build_apply(session: u64, tx: *const u8, tx_len: 
         let session = lookup(&SESSIONS, session)?;
         let sender = sender.ok_or_else(|| (Status::BadInput, "no sender".to_owned()))?;
         use alloy_eips::eip2718::Decodable2718;
-        let tx = TransactionSigned::decode_2718(&mut &tx[..]).map_err(|e| (Status::BadInput, format!("transaction: {e}")))?;
-        let receipt = session.apply(tx, sender).map_err(|e| (Status::InvalidBlock, e))?;
+        let tx = TransactionSigned::decode_2718(&mut &tx[..]).map_err(|e| (Status::InvalidBlock, format!("transaction: {e}")))?;
+        let receipt = session.apply(tx, sender)?;
         let mut out = Vec::new();
         receipt.encode_into(&mut out);
         Ok(out)
     })
 }
 
-/// Finish and free a build. Output: [`wire::BlockResult`]'s encoding, whose root the block's header must carry.
+/// Ask an open build to report, when it finishes, every account its block wrote, with the values the sealed block holds
+/// (see [`build::BuildSession::report_accounts`]); for a built block kept without being imported. No output.
+///
+/// # Safety
+/// Out pointers valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arkiv_build_report_accounts(session: u64, out_ptr: *mut *mut u8, out_len: *mut usize) -> i32 {
+    guarded(out_ptr, out_len, || {
+        lookup(&SESSIONS, session)?.report_accounts();
+        Ok(Vec::new())
+    })
+}
+
+/// Finish and free a build. Output: [`wire::BlockResult`]'s encoding, whose root the block's header must carry, with the
+/// accounts the block wrote when [`arkiv_build_report_accounts`] asked for them.
 ///
 /// # Safety
 /// Out pointers valid.
@@ -772,7 +869,7 @@ pub unsafe extern "C" fn arkiv_build_finish(session: u64, out_ptr: *mut *mut u8,
     guarded(out_ptr, out_len, move || {
         let session = remove(&SESSIONS, session).ok_or_else(|| (Status::BadInput, format!("unknown or finished build {session}")))?;
         let session = Arc::try_unwrap(session).map_err(|_| (Status::BadInput, "the build is still applying a transaction".to_owned()))?;
-        session.finish().map(|r| r.encode()).map_err(|e| (Status::InvalidBlock, e))
+        session.finish().map(|r| r.encode())
     })
 }
 

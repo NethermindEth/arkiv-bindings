@@ -1,6 +1,7 @@
 //! The shim against the live chain's published facts: Rabdi's genesis block, as its public RPC reports it.
 
 use super::*;
+use reth_evm::execute::{BlockExecutionError, BlockValidationError};
 
 const RABDI_GENESIS: &str = include_str!("../testdata/rabdi-genesis.json");
 
@@ -42,6 +43,53 @@ fn a_block_off_the_head_is_refused() {
 }
 
 #[test]
+fn ffi_rejects_malformed_blocks_as_invalid_but_bad_handles_as_bad_input() {
+    let handle = register(&NODES, Node::open(RABDI_GENESIS, None).unwrap());
+
+    let malformed_block = [0xc0];
+    let execute = |handle, senders: &[u8], apply: i32| {
+        let mut output_ptr = std::ptr::null_mut();
+        let mut output_len = 0;
+        let status = unsafe {
+            arkiv_execute_block(
+                handle,
+                malformed_block.as_ptr(),
+                malformed_block.len(),
+                senders.as_ptr(),
+                senders.len(),
+                apply,
+                &mut output_ptr,
+                &mut output_len,
+            )
+        };
+        unsafe { arkiv_free(output_ptr, output_len) };
+        status
+    };
+
+    let malformed_status = execute(handle, &[], 0);
+    let sender_metadata_status = execute(handle, &[0], 0);
+    let apply_status = execute(handle, &[], 3);
+    let invalid_handle_status = execute(0, &[], 0);
+    arkiv_close(handle);
+
+    assert_eq!(malformed_status, Status::InvalidBlock as i32);
+    assert_eq!(sender_metadata_status, Status::BadInput as i32);
+    assert_eq!(apply_status, Status::BadInput as i32);
+    assert_eq!(invalid_handle_status, Status::BadInput as i32);
+}
+
+#[test]
+fn execution_errors_keep_validation_and_internal_statuses() {
+    let (status, message) = super::block_execution_error(BlockExecutionError::Validation(BlockValidationError::msg("validation")));
+    assert_eq!(status, Status::InvalidBlock);
+    assert_eq!(message, "validation");
+
+    let (status, message) = super::block_execution_error(BlockExecutionError::msg("internal"));
+    assert_eq!(status, Status::Internal);
+    assert_eq!(message, "internal");
+}
+
+#[test]
 fn genesis_accounts_are_readable() {
     let node = Node::open(RABDI_GENESIS, None).unwrap();
     let genesis: serde_json::Value = serde_json::from_str(RABDI_GENESIS).unwrap();
@@ -51,17 +99,18 @@ fn genesis_accounts_are_readable() {
     assert_eq!(node.account(address).unwrap().map(|a| a.0), Some(expected));
 }
 
-/// Rabdi blocks 1-700 with their senders, from `testdata/rabdi-vectors-1-700.jsonl.gz` (see `examples/vectors.rs`).
+/// Rabdi blocks 1-700 with their senders, from the plugin tests' fixture (raw RLP, gzipped).
 fn rabdi_blocks() -> Vec<(Block, Vec<Address>)> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/rabdi-vectors-1-700.jsonl.gz");
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap()), &mut text).unwrap();
-    text.lines()
+    use alloy_consensus::transaction::SignerRecoverable;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/rabdi-blocks-1-700.rlp.hex.gz");
+    let out = std::process::Command::new("gzip").args(["-dc", path]).output().expect("gzip");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
         .map(|line| {
-            let vector: serde_json::Value = serde_json::from_str(line).unwrap();
-            let bytes = alloy_primitives::hex::decode(vector["rlp"].as_str().unwrap()).unwrap();
+            let bytes = alloy_primitives::hex::decode(line).unwrap();
             let block = Block::decode(&mut &bytes[..]).unwrap();
-            let senders = vector["senders"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().parse().unwrap()).collect();
+            let senders = block.body.transactions.iter().map(|tx| tx.recover_signer().unwrap()).collect();
             (block, senders)
         })
         .collect()
@@ -118,6 +167,41 @@ fn building_rabdi_blocks_reproduces_their_purge_and_root() {
     assert!(checked >= 3, "{checked} blocks with a non-empty purge");
 }
 
+/// A build asked for its accounts reports, for each of the first Rabdi blocks with a user transaction, exactly the
+/// accounts and values executing that block reports; a build not asked reports none. A block kept without being
+/// imported (testing_commitBlockV1) gets its account trie from these.
+#[test]
+fn a_build_asked_for_its_accounts_reports_what_its_execution_reports() {
+    let node = Node::open(RABDI_GENESIS, None).unwrap();
+    let mut checked = 0;
+    for (block, senders) in rabdi_blocks() {
+        if block.body.transactions.len() > 1 {
+            let [reported, unreported] = [true, false].map(|report| {
+                let session = node.build_begin(block.header.clone()).unwrap();
+                if report {
+                    session.report_accounts();
+                }
+                for (tx, sender) in block.body.transactions.iter().zip(&senders) {
+                    session.apply(tx.clone(), *sender).unwrap();
+                }
+                session.finish().unwrap()
+            });
+            let number = block.header.number;
+            let executed = node.execute_block(block, senders, Apply::Commit).unwrap();
+            assert!(!executed.accounts.is_empty(), "block {number} wrote accounts");
+            assert_eq!(reported.accounts, executed.accounts, "accounts of block {number}");
+            assert!(unreported.accounts.is_empty(), "block {number}: a build not asked reports no account");
+            checked += 1;
+            if checked == 5 {
+                return;
+            }
+            continue;
+        }
+        node.execute_block(block, senders, Apply::Commit).unwrap();
+    }
+    panic!("{checked} blocks with user transactions");
+}
+
 /// A transaction Arkiv's executor refuses is skipped and leaves the build as it was.
 #[test]
 fn a_refused_transaction_leaves_the_build_untouched() {
@@ -126,8 +210,9 @@ fn a_refused_transaction_leaves_the_build_untouched() {
     let (block, senders) = &blocks[0];
     let session = node.build_begin(block.header.clone()).unwrap();
     // The block's purge from any other sender is refused ("purgeExpired is protocol-only").
-    let refused = session.apply(block.body.transactions[0].clone(), Address::repeat_byte(0x11));
-    assert!(refused.unwrap_err().contains("protocol-only"));
+    let (status, refused) = session.apply(block.body.transactions[0].clone(), Address::repeat_byte(0x11)).unwrap_err();
+    assert_eq!(status, Status::InvalidBlock);
+    assert!(refused.contains("protocol-only"));
     session.apply(block.body.transactions[0].clone(), senders[0]).unwrap();
     assert_eq!(session.finish().unwrap().state_root, block.header.state_root);
 }
@@ -209,6 +294,8 @@ fn empty_blocks_are_accepted_and_the_chain_continues() {
         node.execute_block(block.clone(), senders.clone(), Apply::Commit).unwrap();
     }
     let (_, _, root) = node.head().unwrap();
+    let tenth = blocks[9].0.header.hash_slow();
+    assert_eq!(node.head_and_tag().unwrap().3, tenth);
     let empty_after = |parent: &alloy_consensus::Header| {
         let mut header = parent.clone();
         header.parent_hash = parent.hash_slow();
@@ -227,6 +314,9 @@ fn empty_blocks_are_accepted_and_the_chain_continues() {
     node.execute_block(second.clone(), vec![], Apply::Commit).unwrap();
     let (_, tag, head_root) = node.head().unwrap();
     assert_eq!((tag, head_root), (second.header.hash_slow(), root), "the head names the latest block, its state unchanged");
+    let (commit, latest, persisted_root, persisted) = node.head_and_tag().unwrap();
+    assert_eq!((commit, latest, persisted_root), node.head().unwrap());
+    assert_eq!(persisted, tenth, "the head commit, which a copy of the files reopens at, is still the last block that changed state");
 
     let session = node.build_begin(empty_after(&second.header).header).unwrap();
     assert_eq!(session.finish().unwrap().state_root, root, "a build with nothing applied keeps the parent's root");
@@ -341,4 +431,79 @@ fn a_held_empty_block_loses_to_its_sibling() {
     node.adopt(second.header.hash_slow()).unwrap();
     assert_eq!(node.head().unwrap().1, second.header.hash_slow());
     assert_eq!(node.adopt(first.header.hash_slow()).unwrap_err().0, Status::NotOnHead);
+}
+
+#[test]
+fn a_call_accepts_only_the_live_held_block() {
+    let node = Node::open(RABDI_GENESIS, None).unwrap();
+    let (target, senders) = rabdi_blocks().into_iter().next().unwrap();
+    let parent = node.head().unwrap();
+    node.execute_block(target.clone(), senders, Apply::Hold).unwrap();
+
+    let request = wire::CallRequest {
+        from: Address::ZERO,
+        to: Some(Address::repeat_byte(0x11)),
+        data: vec![],
+        value: U256::ZERO,
+        gas: target.header.gas_limit,
+        gas_price: 0,
+        nonce: 0,
+        // The block identity comes from the held hash; this is only the call's execution-environment number.
+        block_number: target.header.number + 123_456,
+        timestamp: target.header.timestamp,
+        base_fee: target.header.base_fee_per_gas.unwrap_or_default(),
+        block_gas_limit: target.header.gas_limit,
+        beneficiary: target.header.beneficiary,
+        held_block_hash: Some(target.header.hash_slow()),
+    };
+
+    assert!(node.call(&request).is_ok(), "a live held child is a valid call target");
+    assert_eq!(node.head().unwrap(), parent, "the call does not move the native head");
+
+    node.adopt(target.header.hash_slow()).unwrap();
+    assert_eq!(node.call(&request).unwrap_err().0, Status::NotOnHead, "an adopted result is no longer a held proof");
+}
+
+/// A call at a live held block runs under the block fields it carries: a simulated number (a block override) reads
+/// the same state under its own number. An entity create resolves its expiry from the number,
+/// `max(expiresAt, number + minLifetime)`, and buys storage from it: under the highest number it fails.
+#[test]
+fn a_held_call_runs_under_its_own_block_number() {
+    use alloy_consensus::Transaction as _;
+    let node = Node::open(RABDI_GENESIS, None).unwrap();
+    let blocks = rabdi_blocks();
+    let (target, senders) = blocks[0].clone();
+    node.execute_block(target.clone(), senders, Apply::Hold).unwrap();
+    // The fixture's first entity create, re-sent by a fresh caller, under the number it was mined at and the highest.
+    let (mined, create) = blocks
+        .iter()
+        .find_map(|(block, _)| {
+            let create = block.body.transactions.iter().find(|&tx| tx.to() == Some(ARKIV_ADDRESS) && tx.input().starts_with(&[0x49, 0x65, 0x00, 0x44]))?;
+            Some((block.header.number, create.clone()))
+        })
+        .unwrap();
+    let call_under = |number: u64| {
+        node.call(&wire::CallRequest {
+            from: Address::repeat_byte(0x11),
+            to: Some(ARKIV_ADDRESS),
+            data: create.input().to_vec(),
+            value: U256::ZERO,
+            gas: target.header.gas_limit,
+            gas_price: 0,
+            nonce: 0,
+            block_number: number,
+            timestamp: target.header.timestamp,
+            base_fee: target.header.base_fee_per_gas.unwrap_or_default(),
+            block_gas_limit: target.header.gas_limit,
+            beneficiary: target.header.beneficiary,
+            held_block_hash: Some(target.header.hash_slow()),
+        })
+    };
+
+    let at_mined = call_under(mined).unwrap();
+    assert_eq!(at_mined.status, "success", "{:?}", at_mined.error);
+    let at_highest = call_under(u64::MAX).unwrap();
+    assert_eq!(at_highest.status, "revert");
+    let reason = String::from_utf8_lossy(&at_highest.output);
+    assert!(reason.contains(&format!("expiry overflow ({} + ", u64::MAX)), "the call ran under the number it carried: {reason}");
 }

@@ -136,7 +136,7 @@ public class ArkivNativeTests
             using (Assert.EnterMultipleScope())
             {
                 Assert.That(offHead.Status, Is.EqualTo(ArkivStatus.NotOnHead));
-                Assert.That(garbage.Status, Is.EqualTo(ArkivStatus.BadInput));
+                Assert.That(garbage.Status, Is.EqualTo(ArkivStatus.InvalidBlock), "a block that does not decode is invalid");
             }
         }
         finally

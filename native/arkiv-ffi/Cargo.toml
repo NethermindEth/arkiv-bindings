@@ -10,8 +10,8 @@ description = "C ABI over Arkiv's own executor and GolemDB store, for Nethermind
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# Every Arkiv crate is pinned to the tag the Rabdi image (ghcr.io/arkiv-network/arkiv-reth:v1.0.0)
-# was built from, so the state transition and the state root are the deployed ones, not a copy.
+# Every Arkiv crate is pinned to the v1.0.0 release, the one the image ghcr.io/arkiv-network/arkiv-reth:v1.0.0 is built
+# from and this plugin was tested against, so the state transition and the state root are that release's, not a copy.
 [dependencies]
 arkiv-reth-executor = { git = "https://github.com/Arkiv-Network/arkiv", tag = "v1.0.0" }
 arkiv-reth-statemanager = { git = "https://github.com/Arkiv-Network/arkiv", tag = "v1.0.0" }
@@ -42,7 +42,6 @@ golemdb-cells = { git = "https://github.com/Arkiv-Network/golemdb", tag = "v1.0.
 golemdb-merkle = { git = "https://github.com/Arkiv-Network/golemdb", tag = "v1.0.0" }
 
 [dev-dependencies]
-flate2 = "1.1"
 alloy-rpc-types-eth = "2.5"
 alloy-rpc-types-engine = { version = "2.5", features = ["serde"] }
 alloy-signer-local = "2.5"

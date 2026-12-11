@@ -9,7 +9,8 @@ namespace Nethermind.Arkiv.Native.Test;
 
 /// <summary>
 /// Where the bindings look for the library with no path configured: beside their assembly, then in the application's
-/// base directory, then beside the executable; with none there, the runtime's loader searches.
+/// base directory, then beside the executable, then in the directories the host lists for native libraries, in their
+/// order; with none there, the operating system's loader searches.
 /// </summary>
 public class ArkivNativePathTests
 {
@@ -23,9 +24,11 @@ public class ArkivNativePathTests
 
     private string Dir(string name) => Directory.CreateDirectory(Path.Combine(_root, name)).FullName;
 
-    [TestCase("bindings,application,executable", "bindings")]
-    [TestCase("application,executable", "application")]
-    [TestCase("executable", "executable")]
+    [TestCase("bindings,application,executable,native1,native2", "bindings")]
+    [TestCase("application,executable,native1,native2", "application")]
+    [TestCase("executable,native1,native2", "executable")]
+    [TestCase("native1,native2", "native1")]
+    [TestCase("native2", "native2")]
     [TestCase("", null)]
     public void Takes_the_first_directory_holding_the_library(string holding, string? expected)
     {
@@ -38,7 +41,9 @@ public class ArkivNativePathTests
             null,
             Path.Combine(Dir("bindings"), "Nethermind.Arkiv.Bindings.dll"),
             Dir("application"),
-            Path.Combine(Dir("executable"), "app"));
+            Path.Combine(Dir("executable"), "app"),
+            // As the host lists them: separated, each with a trailing separator, an empty entry among them.
+            string.Join(Path.PathSeparator, Dir("native1") + Path.DirectorySeparatorChar, string.Empty, Dir("native2") + Path.DirectorySeparatorChar));
 
         Assert.That(result, Is.EqualTo(expected is null ? null : Path.Combine(_root, expected, ArkivNative.LibraryFileName)));
     }
@@ -49,7 +54,7 @@ public class ArkivNativePathTests
         string applicationPath = Path.Combine(Dir("application"), ArkivNative.LibraryFileName);
         File.WriteAllBytes(applicationPath, []);
 
-        Assert.That(ArkivNative.ResolveLibraryPath(null, string.Empty, Dir("application"), null), Is.EqualTo(applicationPath));
+        Assert.That(ArkivNative.ResolveLibraryPath(null, string.Empty, Dir("application"), null, null), Is.EqualTo(applicationPath));
     }
 
     [Test]
@@ -58,6 +63,6 @@ public class ArkivNativePathTests
         File.WriteAllBytes(Path.Combine(Dir("application"), ArkivNative.LibraryFileName), []);
         const string explicitPath = "/custom/libarkiv_ffi.so";
 
-        Assert.That(ArkivNative.ResolveLibraryPath(explicitPath, string.Empty, Dir("application"), null), Is.EqualTo(explicitPath));
+        Assert.That(ArkivNative.ResolveLibraryPath(explicitPath, string.Empty, Dir("application"), null, null), Is.EqualTo(explicitPath));
     }
 }

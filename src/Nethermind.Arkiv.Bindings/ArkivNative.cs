@@ -4,7 +4,6 @@
 using System;
 using System.Buffers.Binary;
 using System.IO;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -100,7 +99,7 @@ public static unsafe class ArkivNative
     /// <summary>Whether the choice was left to the search: <c>Configure(null)</c>, or no <see cref="Configure"/> before the first call.</summary>
     private static bool _searched;
 
-    /// <summary>The chosen library file; null leaves it to the runtime's loader, and then to the package's own library.</summary>
+    /// <summary>The chosen library file; null leaves it to the operating system's loader, and then to the package's own library.</summary>
     private static string? _libraryPath;
 
     /// <summary>The module every call goes to, once loaded; zero before.</summary>
@@ -121,16 +120,17 @@ public static unsafe class ArkivNative
     /// <para>
     /// A relative path, a bare file name included, is made absolute against the working directory once, and that file is
     /// the one checked, kept and loaded. A chosen file that cannot be loaded fails with its path and the loader's reason:
-    /// the runtime's own search, which would load whatever library of that name it finds, is not tried in its place.
-    /// Without a chosen file (null, and no library where <see cref="ResolveLibraryPath"/> looks) the runtime's loader
-    /// searches, and then the package's own library is loaded from <c>runtimes/&lt;rid&gt;/native</c> beside this
-    /// assembly.
+    /// no search, which would load whatever library of that name it finds, is tried in its place. Without a chosen file
+    /// (null, and no library where <see cref="ResolveLibraryPath"/> looks) the operating system's loader searches for the
+    /// library's file name, and then the package's own library is loaded from <c>runtimes/&lt;rid&gt;/native</c> beside
+    /// this assembly.
     /// </para>
     /// <para>
-    /// The bindings load the library themselves and take its functions from the loaded module, so no
-    /// <c>DllImport</c> resolver of their assembly, and no unmanaged-library handler of its load context, is consulted
-    /// or set: a host's own resolver for the bindings' assembly neither conflicts with this nor changes which library
-    /// they use.
+    /// The bindings load the library with the operating system's loader themselves, by file, and take its functions
+    /// from the loaded module, so no <c>DllImport</c> resolver of their assembly, no <c>LoadUnmanagedDll</c> of its load
+    /// context and no <c>ResolvingUnmanagedDll</c> handler is consulted or set: no code of the host's runs while the
+    /// library is chosen and loaded, and a host's own resolver for the bindings' assembly neither conflicts with this
+    /// nor changes which library they use.
     /// </para>
     /// </remarks>
     /// <exception cref="FileNotFoundException">There is no file at <paramref name="path"/>: nothing changes.</exception>
@@ -151,29 +151,51 @@ public static unsafe class ArkivNative
                 throw new InvalidOperationException(
                     $"Arkiv's native library is already chosen ({Chosen()}): {nameof(Configure)} can choose it only once, before the first call into the library.");
             }
-            _libraryPath = file ?? ResolveLibraryPath(null, typeof(ArkivNative).Assembly.Location, AppContext.BaseDirectory, Environment.ProcessPath);
+            _libraryPath = file ?? Search();
             _searched = file is null;
             _chosen = true;
         }
     }
 
+    /// <summary>The library <c>Configure(null)</c> chooses: <see cref="ResolveLibraryPath"/> over this process's directories.</summary>
+    private static string? Search() =>
+        ResolveLibraryPath(null, typeof(ArkivNative).Assembly.Location, AppContext.BaseDirectory, Environment.ProcessPath,
+            AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") as string);
+
     /// <summary>
     /// The library to load: <paramref name="path"/> when configured; otherwise the first library file (<c>libarkiv_ffi.so</c>
-    /// on Linux, <c>libarkiv_ffi.dylib</c> on macOS) beside this assembly, in the application's base directory, or beside
+    /// on Linux, <c>libarkiv_ffi.dylib</c> on macOS) beside this assembly, in the application's base directory, beside
     /// the executable (a single-file application can extract its assemblies elsewhere, as its bundle says, and then the
-    /// first two are the extraction directory); null when none has one, which leaves the search to the runtime's loader.
+    /// first two are the extraction directory), or in one of the directories the host lists for native libraries
+    /// (<paramref name="nativeSearchDirectories"/>, the runtime's <c>NATIVE_DLL_SEARCH_DIRECTORIES</c>, in their order:
+    /// among them those of the application's dependencies, such as the package's <c>runtimes/&lt;rid&gt;/native</c> in
+    /// an application not built for one runtime, and where a single-file application extracts its native libraries);
+    /// null when none has one, which leaves the search to the operating system's loader.
     /// </summary>
-    internal static string? ResolveLibraryPath(string? path, string? assemblyLocation, string applicationBaseDirectory, string? executablePath)
+    internal static string? ResolveLibraryPath(string? path, string? assemblyLocation, string applicationBaseDirectory, string? executablePath,
+        string? nativeSearchDirectories)
     {
         if (path is not null) return path;
 
         foreach (string? directory in (ReadOnlySpan<string?>)[DirectoryOf(assemblyLocation), applicationBaseDirectory, DirectoryOf(executablePath)])
         {
-            if (string.IsNullOrEmpty(directory)) continue;
-            string candidate = Path.Combine(directory, LibraryFileName);
-            if (File.Exists(candidate)) return candidate;
+            if (Holding(directory) is { } candidate) return candidate;
+        }
+        if (nativeSearchDirectories is not null)
+        {
+            foreach (string directory in nativeSearchDirectories.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (Holding(directory) is { } candidate) return candidate;
+            }
         }
         return null;
+
+        static string? Holding(string? directory)
+        {
+            if (string.IsNullOrEmpty(directory)) return null;
+            string candidate = Path.Combine(directory, LibraryFileName);
+            return File.Exists(candidate) ? candidate : null;
+        }
     }
 
     private static string? DirectoryOf(string? file) => string.IsNullOrEmpty(file) ? null : Path.GetDirectoryName(file);
@@ -196,7 +218,7 @@ public static unsafe class ArkivNative
             if (_exports is { } exports) return exports;
             if (_module == 0)
             {
-                string? file = _chosen ? _libraryPath : ResolveLibraryPath(null, typeof(ArkivNative).Assembly.Location, AppContext.BaseDirectory, Environment.ProcessPath);
+                string? file = _chosen ? _libraryPath : Search();
                 nint module = LoadModule(file, out string library);
                 if (!_chosen)
                 {
@@ -214,8 +236,9 @@ public static unsafe class ArkivNative
     }
 
     /// <summary>
-    /// Loads <paramref name="file"/>, or with none the library the runtime's loader finds, or else the package's own;
-    /// <paramref name="library"/> names what was loaded.
+    /// Loads <paramref name="file"/>, or with none the library the operating system's loader finds by its file name, or
+    /// else the package's own; <paramref name="library"/> names what was loaded. Every load is by file, through the
+    /// operating system's loader alone, so nothing of the host's runs during it.
     /// </summary>
     private static nint LoadModule(string? file, out string library)
     {
@@ -233,23 +256,25 @@ public static unsafe class ArkivNative
             }
         }
 
-        Assembly assembly = typeof(ArkivNative).Assembly;
-        if (NativeLibrary.TryLoad(Library, assembly, null, out nint found))
+        if (NativeLibrary.TryLoad(LibraryFileName, out nint found))
         {
             library = LibraryFileName;
             return found;
         }
 
-        string packaged = Path.Combine("runtimes", RuntimeIdentifier(), "native", LibraryFileName);
-        library = DirectoryOf(assembly.Location) is { } directory ? Path.Combine(directory, packaged) : packaged;
+        // Beside the bindings' assembly, or, when it has no file of its own (bundled in a single-file application), in
+        // the application's base directory.
+        string directory = DirectoryOf(typeof(ArkivNative).Assembly.Location) ?? AppContext.BaseDirectory;
+        library = Path.Combine(directory, "runtimes", RuntimeIdentifier(), "native", LibraryFileName);
         try
         {
-            return NativeLibrary.Load(packaged, assembly, DllImportSearchPath.AssemblyDirectory);
+            return NativeLibrary.Load(library);
         }
         catch (Exception exception) when (exception is DllNotFoundException or BadImageFormatException)
         {
             string message = $"Arkiv's native library could not be loaded: there is no {LibraryFileName} beside the bindings, in the application's base " +
-                $"directory or beside the executable, the loader's search found none, and the package's '{library}' did not load: {exception.Message.TrimEnd()}";
+                $"directory, beside the executable or in the host's native library directories, the operating system's loader found none, and the " +
+                $"package's '{library}' did not load: {LoaderReason(exception, library)}";
             throw exception is BadImageFormatException ? new BadImageFormatException(message, library, exception) : new DllNotFoundException(message, exception);
         }
     }

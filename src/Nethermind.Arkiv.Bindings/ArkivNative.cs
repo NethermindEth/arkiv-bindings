@@ -74,9 +74,10 @@ public sealed class ArkivNativeException(ArkivStatus status, string message) : E
 /// its <see cref="BuildFinish"/> or <see cref="BuildAbort"/>. A finish that overlaps a <see cref="BuildApply"/> or
 /// <see cref="BuildReportAccounts"/> on the same session fails with <see cref="ArkivStatus.BadInput"/> if that call
 /// still holds the session in the library, but can succeed if the call has already let go of it and is only returning
-/// its result; either way the finish ends the session, so a failed one ends the build without a result, and any later
-/// call on the session but <see cref="BuildAbort"/>, which ignores it, fails with <see cref="ArkivStatus.BadInput"/>.
-/// Everything else may run concurrently, dry runs and builds of the same block included.
+/// its result; either way the finish removes the session, so a failed one ends the build without a result. Later calls
+/// that reach the library with that session fail with <see cref="ArkivStatus.BadInput"/>, except
+/// <see cref="BuildAbort"/>, which ignores the removed session; a call whose arguments fail the bindings' own checks
+/// does not reach the library. Everything else may run concurrently, dry runs and builds of the same block included.
 /// </para>
 /// </remarks>
 public static unsafe class ArkivNative

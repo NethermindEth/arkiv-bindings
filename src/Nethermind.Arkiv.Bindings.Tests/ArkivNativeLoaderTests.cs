@@ -505,7 +505,7 @@ public sealed class ArkivNativeLoaderTests
     /// The bindings load the library with the operating system's loader, by file, so the load context they run in is not
     /// asked for it: neither its <c>LoadUnmanagedDll</c> nor a <c>ResolvingUnmanagedDll</c> handler, while the first
     /// call, with nothing configured and no library where <c>Configure(null)</c> looks, has the operating system's loader
-    /// search (it finds none here) and then loads the package's library beside the bindings. No code of the host's runs
+    /// search (it finds none here) and then loads the package's library beside the bindings. Neither managed hook runs
     /// while the bindings choose and load the library.
     /// </summary>
     [Test]

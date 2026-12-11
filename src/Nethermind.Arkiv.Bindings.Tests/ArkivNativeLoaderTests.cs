@@ -3,19 +3,25 @@
 
 using System;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.Loader;
+using System.Threading;
+using System.Threading.Tasks;
 using NUnit.Framework;
 
 namespace Nethermind.Arkiv.Native.Test;
 
 /// <summary>
-/// The bindings refuse, before they open a store, a native library whose ABI is not the one they were written for — one
-/// that predates versioning (no <c>arkiv_abi_version</c>) or reports another version — and say which they found. They
-/// refuse a configured library path with no file there too, and report a configured library that cannot be loaded with
-/// the loader's reason. Each case that configures the loader runs in a load context of its own, so that this process's
-/// stays unconfigured.
+/// The bindings refuse, before they open a store or list one, a native library whose ABI is not the one they were
+/// written for — one that predates versioning (no <c>arkiv_abi_version</c>) or reports another version — and say which
+/// they found. They refuse a configured library path with no file there too, and report a configured library that cannot
+/// be loaded with the loader's reason. The library is chosen once, so every call goes to one module: a later
+/// <see cref="ArkivNative.Configure"/> naming another library is refused, before or after the first call, and racing it
+/// with the first call ends one way or the other, never both. Each case that configures or loads the library runs in a
+/// load context of its own, so that this process's stays unconfigured.
 /// </summary>
 [TestFixture]
 [NonParallelizable]
@@ -246,6 +252,289 @@ public sealed class ArkivNativeLoaderTests
             AppContext.SetData(BaseDirectoryKey, baseDirectory);
             context.Unload();
             Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// The library a <see cref="ArkivNative.Configure"/> chose is the one every call uses. Repeating that choice changes
+    /// nothing; another, a library file or the search, is refused and leaves the choice as it was.
+    /// </summary>
+    [Test]
+    public void A_configured_library_stays_the_one_every_call_uses()
+    {
+        string other = LegacyLibrary;
+        if (!File.Exists(other)) Assert.Ignore($"no library at {other}");
+        AssemblyLoadContext context = NewContext();
+        try
+        {
+            Type native = Bindings(context, typeof(ArkivNative).Assembly.Location);
+            Call(native, nameof(ArkivNative.Configure), PackagedLibrary);
+            ulong handle = BitConverter.ToUInt64((byte[])Call(native, nameof(ArkivNative.Open), ArkivNativeTests.Genesis, null)!);
+
+            Call(native, nameof(ArkivNative.Configure), PackagedLibrary);
+            InvalidOperationException another = Assert.Throws<InvalidOperationException>(() => Call(native, nameof(ArkivNative.Configure), other))!;
+            Assert.Throws<InvalidOperationException>(() => Call(native, nameof(ArkivNative.Configure), [null]));
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(another.Message, Does.Contain($"already chosen ('{PackagedLibrary}')"));
+                Assert.That(LibraryPath(native), Is.EqualTo(PackagedLibrary));
+                Assert.That(((byte[])Call(native, nameof(ArkivNative.Head), handle)!).Length, Is.EqualTo(8 + 3 * 32), "the chain is still served");
+            }
+            Call(native, nameof(ArkivNative.Close), handle);
+        }
+        finally
+        {
+            context.Unload();
+        }
+    }
+
+    /// <summary>
+    /// Codex's case, the ABI-3 side: the first call, with nothing configured, loads the library (here the package's own)
+    /// and every call keeps going to it. A late <see cref="ArkivNative.Configure"/> naming an older library is refused, and
+    /// a call made for the first time after it, which a library of ABI 2 or earlier would not have, still reaches the
+    /// library first loaded.
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public void A_late_configuration_cannot_move_calls_off_the_loaded_library(bool previous)
+    {
+        string older = OlderLibrary(previous);
+        AssemblyLoadContext context = NewContext();
+        try
+        {
+            Type native = Bindings(context, typeof(ArkivNative).Assembly.Location);
+            ulong handle = BitConverter.ToUInt64((byte[])Call(native, nameof(ArkivNative.Open), ArkivNativeTests.Genesis, null)!);
+
+            Assert.Throws<InvalidOperationException>(() => Call(native, nameof(ArkivNative.Configure), older));
+            // The bindings' copy in this load context has its own exception type: compare it by name.
+            Exception unknown = Assert.Catch(() => Call(native, nameof(ArkivNative.BuildReportAccounts), 0UL))!;
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(unknown.GetType().FullName, Is.EqualTo(typeof(ArkivNativeException).FullName));
+                Assert.That(unknown.GetType().GetProperty(nameof(ArkivNativeException.Status))!.GetValue(unknown)!.ToString(), Is.EqualTo(nameof(ArkivStatus.BadInput)),
+                    "the call reached the loaded library, which knows no build 0");
+                Assert.That(((byte[])Call(native, nameof(ArkivNative.Head), handle)!).Length, Is.EqualTo(8 + 3 * 32));
+            }
+            Call(native, nameof(ArkivNative.Close), handle);
+        }
+        finally
+        {
+            context.Unload();
+        }
+    }
+
+    /// <summary>
+    /// Codex's case, the other side: the first call, with nothing configured, finds an older library beside the bindings
+    /// (the first place <c>Configure(null)</c> looks) and refuses it. A late <see cref="ArkivNative.Configure"/> naming the
+    /// right library is refused too, and every call keeps refusing the library first loaded, by its own name.
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public void A_late_configuration_cannot_replace_a_refused_library(bool previous)
+    {
+        string older = OlderLibrary(previous);
+        string root = NewDirectory();
+        string assembly = BindingsBeside(root, older, out string flat);
+        AssemblyLoadContext context = NewContext();
+        try
+        {
+            Type native = Bindings(context, assembly);
+            BadImageFormatException first = Assert.Throws<BadImageFormatException>(() => Call(native, nameof(ArkivNative.Open), ArkivNativeTests.Genesis, null))!;
+            InvalidOperationException late = Assert.Throws<InvalidOperationException>(() => Call(native, nameof(ArkivNative.Configure), PackagedLibrary))!;
+            BadImageFormatException again = Assert.Throws<BadImageFormatException>(() => Call(native, nameof(ArkivNative.Open), ArkivNativeTests.Genesis, null))!;
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(LibraryPath(native), Is.EqualTo(flat), "with nothing configured the first call looked beside the bindings first");
+                Assert.That(first.FileName, Is.EqualTo(flat));
+                Assert.That(late.Message, Does.Contain($"already chosen ('{flat}')"));
+                Assert.That(again.FileName, Is.EqualTo(flat), "still the library first loaded");
+                Assert.That(again.Message, Does.Contain($"but these bindings need ABI version {ArkivNative.AbiVersion}"));
+            }
+        }
+        finally
+        {
+            context.Unload();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A <see cref="ArkivNative.Configure"/> racing the first call either comes first, and the call uses the library it
+    /// chose, or comes after the first call chose and loaded another, and is refused: never a configuration that succeeds
+    /// while the call went elsewhere. The first call alone would find a library without the version export beside the
+    /// bindings; the configuration names the right one.
+    /// </summary>
+    [Test]
+    public void A_configuration_racing_the_first_call_is_either_used_or_refused()
+    {
+        string legacy = LegacyLibrary;
+        if (!File.Exists(legacy)) Assert.Ignore($"no library at {legacy}");
+        string root = NewDirectory();
+        string assembly = BindingsBeside(root, legacy, out _);
+        int configuredFirst = 0, calledFirst = 0;
+        try
+        {
+            for (int i = 0; i < 24; i++)
+            {
+                AssemblyLoadContext context = NewContext();
+                try
+                {
+                    Type native = Bindings(context, assembly);
+                    using Barrier start = new(2);
+                    Task<Exception?> configure = Task.Run(() => Outcome(start, () => Call(native, nameof(ArkivNative.Configure), PackagedLibrary)));
+                    Task<Exception?> open = Task.Run(() => Outcome(start, () =>
+                        Call(native, nameof(ArkivNative.Close), BitConverter.ToUInt64((byte[])Call(native, nameof(ArkivNative.Open), ArkivNativeTests.Genesis, null)!))));
+                    Task.WaitAll(configure, open);
+
+                    if (configure.Result is null)
+                    {
+                        Assert.That(open.Result, Is.Null, "the configuration came first, so the call used its library");
+                        configuredFirst++;
+                    }
+                    else
+                    {
+                        Assert.That(configure.Result, Is.TypeOf<InvalidOperationException>());
+                        Assert.That(open.Result, Is.TypeOf<BadImageFormatException>(), "the call came first and refused the library it found");
+                        calledFirst++;
+                    }
+                }
+                finally
+                {
+                    context.Unload();
+                }
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+        TestContext.Out.WriteLine($"configuration first {configuredFirst}, call first {calledFirst}");
+
+        static Exception? Outcome(Barrier start, Action action)
+        {
+            start.SignalAndWait();
+            try
+            {
+                action();
+                return null;
+            }
+            catch (Exception e)
+            {
+                return e;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Listing a store's accounts loads and checks the library as opening a chain does: an older library is refused
+    /// before it can touch the directory, which stays empty (no <c>mdbx.dat</c>, no <c>mdbx.lck</c>).
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Refuses_an_older_library_before_listing_a_store(bool previous)
+    {
+        string older = OlderLibrary(previous);
+        string root = NewDirectory();
+        string store = Directory.CreateDirectory(Path.Combine(root, "store")).FullName;
+        AssemblyLoadContext context = NewContext();
+        try
+        {
+            Type native = Bindings(context, typeof(ArkivNative).Assembly.Location);
+            Call(native, nameof(ArkivNative.Configure), older);
+
+            Exception? refused = null;
+            try
+            {
+                Call(native, nameof(ArkivNative.StoreAccounts), store);
+            }
+            catch (Exception e)
+            {
+                refused = e;
+            }
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(refused, Is.TypeOf<BadImageFormatException>());
+                Assert.That((refused as BadImageFormatException)?.FileName, Is.EqualTo(Path.GetFullPath(older)));
+                Assert.That(refused?.Message, Does.Contain($"but these bindings need ABI version {ArkivNative.AbiVersion}"));
+                Assert.That(Directory.EnumerateFileSystemEntries(store).Select(Path.GetFileName), Is.Empty, "the store was not touched");
+            }
+        }
+        finally
+        {
+            context.Unload();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// The bindings load the library themselves: a <c>DllImport</c> resolver a host set for their assembly neither stops
+    /// <see cref="ArkivNative.Configure"/> nor is asked for the library.
+    /// </summary>
+    [Test]
+    public void A_host_resolver_for_the_bindings_assembly_is_not_in_the_way()
+    {
+        AssemblyLoadContext context = NewContext();
+        try
+        {
+            Type native = Bindings(context, typeof(ArkivNative).Assembly.Location);
+            int asked = 0;
+            NativeLibrary.SetDllImportResolver(native.Assembly, (_, _, _) =>
+            {
+                Interlocked.Increment(ref asked);
+                return IntPtr.Zero;
+            });
+
+            Call(native, nameof(ArkivNative.Configure), PackagedLibrary);
+            ulong handle = BitConverter.ToUInt64((byte[])Call(native, nameof(ArkivNative.Open), ArkivNativeTests.Genesis, null)!);
+            Call(native, nameof(ArkivNative.Close), handle);
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(LibraryPath(native), Is.EqualTo(PackagedLibrary));
+                Assert.That(asked, Is.Zero, "the host's resolver was not asked");
+            }
+        }
+        finally
+        {
+            context.Unload();
+        }
+    }
+
+    /// <summary>
+    /// An older library: of the previous ABI (<c>ARKIV_PREVIOUS_LIBRARY</c>, skipped without it) or without the version
+    /// export (<see cref="LegacyLibrary"/>).
+    /// </summary>
+    private static string OlderLibrary(bool previous)
+    {
+        string? library = previous ? Environment.GetEnvironmentVariable("ARKIV_PREVIOUS_LIBRARY") : LegacyLibrary;
+        if (library is null || !File.Exists(library)) Assert.Ignore(previous ? "ARKIV_PREVIOUS_LIBRARY names no library of the previous ABI" : $"no library at {library}");
+        return library;
+    }
+
+    /// <summary>
+    /// A copy of the bindings' assembly in a directory of its own under <paramref name="root"/>, with <paramref name="library"/>
+    /// beside it under the library's file name (<paramref name="flat"/>), where the first call with nothing configured looks first.
+    /// </summary>
+    private static string BindingsBeside(string root, string library, out string flat)
+    {
+        string directory = Directory.CreateDirectory(Path.Combine(root, "bindings")).FullName;
+        string assembly = Path.Combine(directory, Path.GetFileName(typeof(ArkivNative).Assembly.Location));
+        File.Copy(typeof(ArkivNative).Assembly.Location, assembly);
+        flat = Path.Combine(directory, ArkivNative.LibraryFileName);
+        File.CreateSymbolicLink(flat, Path.GetFullPath(library));
+        return assembly;
+    }
+
+    /// <summary>Calls the static method <paramref name="name"/> of the bindings' instance <paramref name="native"/>, throwing what it throws.</summary>
+    private static object? Call(Type native, string name, params object?[] arguments)
+    {
+        try
+        {
+            return native.GetMethod(name)!.Invoke(null, arguments);
+        }
+        catch (TargetInvocationException e) when (e.InnerException is not null)
+        {
+            ExceptionDispatchInfo.Capture(e.InnerException).Throw();
+            throw;
         }
     }
 

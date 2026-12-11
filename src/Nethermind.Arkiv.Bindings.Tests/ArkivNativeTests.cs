@@ -21,7 +21,7 @@ public class ArkivNativeTests
 
     private sealed record Vector(ulong Number, byte[] Rlp, byte[][] Senders, byte[] StateRoot, ulong GasUsed);
 
-    internal static readonly string Genesis =File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "TestData", "rabdi-genesis.json"));
+    internal static readonly string Genesis = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "TestData", "rabdi-genesis.json"));
     private static readonly Lazy<Vector[]> Vectors = new(LoadVectors);
 
     private static Vector[] LoadVectors()

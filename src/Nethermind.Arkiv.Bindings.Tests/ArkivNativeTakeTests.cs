@@ -11,8 +11,10 @@ namespace Nethermind.Arkiv.Native.Test;
 public class ArkivNativeTakeTests
 {
     /// <summary>
-    /// The library's buffer goes back to it once, with the length it gave: after a copy, with a failing status, and
-    /// when it is longer than an array holds, which is refused before any byte is read.
+    /// <c>Take</c> hands the buffer to the release callback it is given once, with the length the library gave: after a
+    /// copy, with a failing status, and when it is longer than an array holds, which is refused before any byte is read.
+    /// The callback here records the calls; that the bindings pass one that reaches the library's <c>arkiv_free</c> is not
+    /// observed, since nothing outside the library can see a buffer freed.
     /// </summary>
     [Test]
     public void Releases_a_native_buffer_once_whatever_it_holds()

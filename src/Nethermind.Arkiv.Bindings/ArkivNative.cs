@@ -147,8 +147,9 @@ public static unsafe class ArkivNative
     /// module, so no <c>DllImport</c> resolver of their assembly, no <c>LoadUnmanagedDll</c> of its load context and no
     /// <c>ResolvingUnmanagedDll</c> handler is consulted or set: a host's own resolver for the bindings' assembly
     /// neither conflicts with this nor changes which library they use. The bindings hold their lock while the library
-    /// loads and its version is checked, so the library's own initialization, that of the libraries it depends on, and
-    /// its <c>arkiv_abi_version</c> run under it: they must not call into the bindings.
+    /// loads and its version is checked, so any initialization the operating system runs as it loads the library and
+    /// the libraries it depends on, and the library's <c>arkiv_abi_version</c>, run under it: they must not call into
+    /// the bindings.
     /// </para>
     /// </remarks>
     /// <exception cref="FileNotFoundException">
@@ -262,8 +263,8 @@ public static unsafe class ArkivNative
     /// else the package's own; <paramref name="library"/> names what was loaded. Every load is by file, through the
     /// operating system's loader alone, so none of the runtime's managed hooks for native libraries (an assembly's
     /// <c>DllImport</c> resolver, a load context's <c>LoadUnmanagedDll</c> or <c>ResolvingUnmanagedDll</c>) is asked;
-    /// the loader runs the library's own initialization, and that of the libraries it depends on, under the bindings'
-    /// lock.
+    /// any initialization the loader runs as it loads the library and the libraries it depends on runs under the
+    /// bindings' lock.
     /// </summary>
     private static nint LoadModule(string? file, out string library)
     {

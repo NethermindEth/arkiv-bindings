@@ -6,7 +6,6 @@ using System.Buffers.Binary;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Runtime.Loader;
 using System.Text;
 using System.Threading;
 
@@ -53,9 +52,11 @@ public sealed class ArkivNativeException(ArkivStatus status, string message) : E
 /// <remarks>
 /// Integers in the byte layouts below are little-endian unless stated otherwise.
 /// <para>
-/// The library must be of <see cref="AbiVersion"/>: the first <see cref="Open"/> checks it before any store opens, and
-/// refuses a library of another version, or one without the <c>arkiv_abi_version</c> export, naming the library and the
-/// version these bindings need. <see cref="Configure"/> chooses which library loads.
+/// Every call goes to one library module, chosen once (see <see cref="Configure"/>). The first call into the library
+/// loads it, checks that its <c>arkiv_abi_version</c> is <see cref="AbiVersion"/>, and takes every function, the one
+/// that frees returned buffers included, from that module. A library of another version, or one without the export, is
+/// refused before any of its other functions runs, so before <see cref="Open"/> or <see cref="StoreAccounts"/> touches a
+/// store; the error names the library and the version these bindings need, and every later call fails the same way.
 /// </para>
 /// <para>
 /// A handle is a number the library checks, not a pointer: an unknown, closed or twice-closed handle fails the call
@@ -69,7 +70,7 @@ public sealed class ArkivNativeException(ArkivStatus status, string message) : E
 /// included.
 /// </para>
 /// </remarks>
-public static unsafe partial class ArkivNative
+public static unsafe class ArkivNative
 {
     private const string Library = "arkiv_ffi";
     private const int AddressLength = 20;
@@ -85,42 +86,69 @@ public static unsafe partial class ArkivNative
     internal static readonly string LibraryFileName =
         OperatingSystem.IsMacOS() ? $"lib{Library}.dylib" : OperatingSystem.IsWindows() ? $"{Library}.dll" : $"lib{Library}.so";
 
-    private static readonly Lock ConfigureLock = new();
-    private static bool _configured;
+    /// <summary>Guards the choice of the library and its loading.</summary>
+    private static readonly Lock Gate = new();
 
-    /// <summary>The library this assembly loads; null leaves the search to the runtime's loader.</summary>
+    /// <summary>Whether the library is chosen: by a <see cref="Configure"/> that succeeded, or by the first call that loaded one.</summary>
+    private static bool _chosen;
+
+    /// <summary>Whether the choice was left to the search: <c>Configure(null)</c>, or no <see cref="Configure"/> before the first call.</summary>
+    private static bool _searched;
+
+    /// <summary>The chosen library file; null leaves it to the runtime's loader, and then to the package's own library.</summary>
     private static string? _libraryPath;
 
-    private static volatile bool _abiChecked;
+    /// <summary>The module every call goes to, once loaded; zero before.</summary>
+    private static nint _module;
 
-    static ArkivNative() =>
-        (AssemblyLoadContext.GetLoadContext(typeof(ArkivNative).Assembly) ?? AssemblyLoadContext.Default).ResolvingUnmanagedDll += OnResolvingUnmanagedDll;
+    /// <summary>The loaded module as errors name it: its file, or the file name the loader's search found.</summary>
+    private static string? _loaded;
 
-    /// <summary>Points the loader at <paramref name="path"/>, or, when null, at the library <see cref="ResolveLibraryPath"/> finds.</summary>
+    /// <summary>The loaded module's functions, published once it passed the version check.</summary>
+    private static volatile Exports? _exports;
+
+    /// <summary>Chooses the library: the file at <paramref name="path"/>, or, when null, the one <see cref="ResolveLibraryPath"/> finds.</summary>
     /// <remarks>
-    /// Call it before the first call into the library. The first configuration that succeeds selects the library for
-    /// this loaded assembly, and a later one does not change it; each <paramref name="path"/> given, later ones too, must
-    /// name a file. A relative path, a bare file name included, is taken against the working directory at that moment and
-    /// kept as the absolute path of the file found there, so the loader opens that file rather than searching by name. A
-    /// configured library that cannot be loaded fails with its path and the loader's reason: the runtime's own search,
-    /// which would load whatever library of that name it finds, is used only when no path is configured. Without a
-    /// configured path or a library <see cref="ResolveLibraryPath"/> finds, the runtime's loader searches, and then the
-    /// package's own library is loaded from <c>runtimes/&lt;rid&gt;/native</c> beside this assembly.
+    /// The library is chosen once, by the first <see cref="Configure"/> that succeeds or, without one, by the first call
+    /// into the library, which then chooses as <c>Configure(null)</c> does. Call it before the first call into the
+    /// library: afterwards it can only repeat the choice made, which does nothing (the same file, or null when the choice
+    /// was left to the search), and any other choice is refused without changing anything.
+    /// <para>
+    /// A relative path, a bare file name included, is made absolute against the working directory once, and that file is
+    /// the one checked, kept and loaded. A chosen file that cannot be loaded fails with its path and the loader's reason:
+    /// the runtime's own search, which would load whatever library of that name it finds, is not tried in its place.
+    /// Without a chosen file (null, and no library where <see cref="ResolveLibraryPath"/> looks) the runtime's loader
+    /// searches, and then the package's own library is loaded from <c>runtimes/&lt;rid&gt;/native</c> beside this
+    /// assembly.
+    /// </para>
+    /// <para>
+    /// The bindings load the library themselves and take its functions from the loaded module, so no
+    /// <c>DllImport</c> resolver of their assembly, and no unmanaged-library handler of its load context, is consulted
+    /// or set: a host's own resolver for the bindings' assembly neither conflicts with this nor changes which library
+    /// they use.
+    /// </para>
     /// </remarks>
-    /// <exception cref="FileNotFoundException">There is no file at <paramref name="path"/>: nothing is configured.</exception>
+    /// <exception cref="FileNotFoundException">There is no file at <paramref name="path"/>: nothing changes.</exception>
+    /// <exception cref="InvalidOperationException">Another library is already chosen: nothing changes.</exception>
+    /// <exception cref="ArgumentException"><paramref name="path"/> is empty or not a valid path.</exception>
     public static void Configure(string? path)
     {
-        if (path is not null && !File.Exists(path))
+        string? file = path is null ? null : Path.GetFullPath(path);
+        if (file is not null && !File.Exists(file))
         {
-            throw new FileNotFoundException($"There is no Arkiv native library at '{path}'.", path);
+            throw new FileNotFoundException($"There is no Arkiv native library at '{file}'.", file);
         }
-        lock (ConfigureLock)
+        lock (Gate)
         {
-            if (_configured) return;
-            string? configured = path is null ? null : Path.GetFullPath(path);
-            _libraryPath = ResolveLibraryPath(configured, typeof(ArkivNative).Assembly.Location, AppContext.BaseDirectory, Environment.ProcessPath);
-            NativeLibrary.SetDllImportResolver(typeof(ArkivNative).Assembly, Resolve);
-            _configured = true;
+            if (_chosen)
+            {
+                if (file is null ? _searched : file == _libraryPath) return;
+                throw new InvalidOperationException(
+                    $"Arkiv's native library is already chosen ({Chosen()}): {nameof(Configure)} can choose it only once, before the first call into the library.");
+            }
+            _libraryPath = file ?? ResolveLibraryPath(null, typeof(ArkivNative).Assembly.Location, AppContext.BaseDirectory, Environment.ProcessPath);
+            _searched = file is null;
+            _chosen = true;
         }
     }
 
@@ -141,90 +169,189 @@ public static unsafe partial class ArkivNative
             if (File.Exists(candidate)) return candidate;
         }
         return null;
-
-        static string? DirectoryOf(string? file) => string.IsNullOrEmpty(file) ? null : Path.GetDirectoryName(file);
     }
 
-    private static nint Resolve(string name, Assembly assembly, DllImportSearchPath? searchPath) =>
-        name == Library && _libraryPath is { } path ? NativeLibrary.Load(path) : nint.Zero;
+    private static string? DirectoryOf(string? file) => string.IsNullOrEmpty(file) ? null : Path.GetDirectoryName(file);
+
+    /// <summary>The choice made, for an error.</summary>
+    private static string Chosen() => (_libraryPath ?? _loaded) is { } library ? $"'{library}'" : "left to the loader's search";
+
+    /// <summary>The loaded library's functions: the gate every call into the library goes through.</summary>
+    private static Exports Native() => _exports ?? Load();
 
     /// <summary>
-    /// Finds the package's library under <c>runtimes/&lt;rid&gt;/native</c> beside the assembly, where a build that is not
-    /// RID-specific puts it, once the runtime's own search has failed. Never in place of a configured library.
+    /// Loads the chosen library, choosing it first as <c>Configure(null)</c> does when nothing chose it yet, checks its
+    /// version and takes its functions. A library that does not load is not chosen by a search, and the next call tries
+    /// again; a loaded one stays the module every call goes to, so one refused stays refused.
     /// </summary>
-    private static nint OnResolvingUnmanagedDll(Assembly context, string name)
+    private static Exports Load()
     {
-        if (context != typeof(ArkivNative).Assembly || !Library.Equals(name, StringComparison.Ordinal) || _libraryPath is not null) return nint.Zero;
-
-        string platform = RuntimeInformation.IsOSPlatform(OSPlatform.Linux) ? "linux"
-            : RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "osx"
-            : RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "win"
-            : throw new PlatformNotSupportedException();
-        string arch = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
-
-        return NativeLibrary.Load($"runtimes/{platform}-{arch}/native/{LibraryFileName}", context, DllImportSearchPath.AssemblyDirectory);
+        lock (Gate)
+        {
+            if (_exports is { } exports) return exports;
+            if (_module == 0)
+            {
+                string? file = _chosen ? _libraryPath : ResolveLibraryPath(null, typeof(ArkivNative).Assembly.Location, AppContext.BaseDirectory, Environment.ProcessPath);
+                nint module = LoadModule(file, out string library);
+                if (!_chosen)
+                {
+                    _libraryPath = file;
+                    _searched = true;
+                    _chosen = true;
+                }
+                _loaded = library;
+                _module = module;
+            }
+            uint? actual = NativeLibrary.TryGetExport(_module, "arkiv_abi_version", out nint version) ? ((delegate* unmanaged<uint>)version)() : null;
+            EnsureAbi(actual, _loaded!);
+            return _exports = new Exports(_module, _loaded!);
+        }
     }
 
-    [LibraryImport(Library)]
-    private static partial uint arkiv_abi_version();
+    /// <summary>
+    /// Loads <paramref name="file"/>, or with none the library the runtime's loader finds, or else the package's own;
+    /// <paramref name="library"/> names what was loaded.
+    /// </summary>
+    private static nint LoadModule(string? file, out string library)
+    {
+        if (file is not null)
+        {
+            library = file;
+            try
+            {
+                return NativeLibrary.Load(file);
+            }
+            catch (Exception exception) when (exception is DllNotFoundException or BadImageFormatException)
+            {
+                string message = $"Arkiv's native library could not be loaded from '{file}': {LoaderReason(exception, file)}";
+                throw exception is BadImageFormatException ? new BadImageFormatException(message, file, exception) : new DllNotFoundException(message, exception);
+            }
+        }
 
-    [LibraryImport(Library)]
-    private static partial int arkiv_open(byte* genesis, nuint genesisLen, byte* dir, nuint dirLen, out byte* outPtr, out nuint outLen);
+        Assembly assembly = typeof(ArkivNative).Assembly;
+        if (NativeLibrary.TryLoad(Library, assembly, null, out nint found))
+        {
+            library = LibraryFileName;
+            return found;
+        }
 
-    [LibraryImport(Library)]
-    private static partial void arkiv_close(ulong handle);
+        string packaged = Path.Combine("runtimes", RuntimeIdentifier(), "native", LibraryFileName);
+        library = DirectoryOf(assembly.Location) is { } directory ? Path.Combine(directory, packaged) : packaged;
+        try
+        {
+            return NativeLibrary.Load(packaged, assembly, DllImportSearchPath.AssemblyDirectory);
+        }
+        catch (Exception exception) when (exception is DllNotFoundException or BadImageFormatException)
+        {
+            string message = $"Arkiv's native library could not be loaded: there is no {LibraryFileName} beside the bindings, in the application's base " +
+                $"directory or beside the executable, the loader's search found none, and the package's '{library}' did not load: {exception.Message.TrimEnd()}";
+            throw exception is BadImageFormatException ? new BadImageFormatException(message, library, exception) : new DllNotFoundException(message, exception);
+        }
+    }
 
-    [LibraryImport(Library)]
-    private static partial void arkiv_free(byte* ptr, nuint len);
+    /// <summary>The package's runtime identifier for this process: <c>&lt;os&gt;-&lt;architecture&gt;</c>.</summary>
+    private static string RuntimeIdentifier()
+    {
+        string platform = OperatingSystem.IsLinux() ? "linux"
+            : OperatingSystem.IsMacOS() ? "osx"
+            : OperatingSystem.IsWindows() ? "win"
+            : throw new PlatformNotSupportedException();
+        return $"{platform}-{RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()}";
+    }
 
-    [LibraryImport(Library)]
-    private static partial int arkiv_head(ulong handle, out byte* outPtr, out nuint outLen);
+    /// <summary>The loader's account of why <paramref name="path"/> did not load.</summary>
+    /// <remarks>
+    /// On Linux the runtime can leave the loader's reason (<c>dlerror</c>) out of the first failed load in a process. For
+    /// a <see cref="DllNotFoundException"/> the loader is asked once more, directly, and gives its reason; any other
+    /// failure is reported as it came.
+    /// </remarks>
+    private static string LoaderReason(Exception exception, string path)
+    {
+        if (exception is DllNotFoundException)
+        {
+            try
+            {
+                NativeLibrary.Free(NativeLibrary.Load(path));
+            }
+            catch (DllNotFoundException again)
+            {
+                return again.Message.TrimEnd();
+            }
+        }
+        return exception.Message.TrimEnd();
+    }
 
-    [LibraryImport(Library)]
-    private static partial int arkiv_execute_block(ulong handle, byte* block, nuint blockLen, byte* senders, nuint sendersLen, int apply, out byte* outPtr, out nuint outLen);
+    /// <summary>
+    /// Throws unless <paramref name="actual"/>, the version <paramref name="library"/> reports (null when it has no
+    /// <c>arkiv_abi_version</c>, as libraries before versioning do not), is <see cref="AbiVersion"/>.
+    /// </summary>
+    internal static void EnsureAbi(uint? actual, string library)
+    {
+        if (actual == AbiVersion) return;
+        string found = actual is { } version ? $"is of ABI version {version}" : "has no arkiv_abi_version export (it predates versioning)";
+        throw new BadImageFormatException($"Arkiv's native library '{library}' {found}, but these bindings need ABI version {AbiVersion}.", library);
+    }
 
-    [LibraryImport(Library)]
-    private static partial int arkiv_adopt(ulong handle, byte* hash, out byte* outPtr, out nuint outLen);
+    /// <summary>The library's functions, every one taken from the same loaded module.</summary>
+    private sealed class Exports
+    {
+        public readonly delegate* unmanaged<byte*, nuint, byte*, nuint, byte**, nuint*, int> Open;
+        public readonly delegate* unmanaged<ulong, void> Close;
+        public readonly delegate* unmanaged<ulong, byte**, nuint*, int> Head;
+        public readonly delegate* unmanaged<ulong, byte*, nuint, byte*, nuint, int, byte**, nuint*, int> ExecuteBlock;
+        public readonly delegate* unmanaged<ulong, byte*, byte**, nuint*, int> Adopt;
+        public readonly delegate* unmanaged<ulong, byte*, byte**, nuint*, int> Account;
+        public readonly delegate* unmanaged<ulong, byte*, nuint, byte**, nuint*, int> Call;
+        public readonly delegate* unmanaged<ulong, byte*, nuint, byte*, nuint, ulong, byte**, nuint*, int> Rpc;
+        public readonly delegate* unmanaged<ulong, ulong, byte**, nuint*, int> PurgeKeys;
+        public readonly delegate* unmanaged<ulong, byte*, nuint, byte**, nuint*, int> BuildBegin;
+        public readonly delegate* unmanaged<ulong, byte*, nuint, byte*, byte**, nuint*, int> BuildApply;
+        public readonly delegate* unmanaged<ulong, byte**, nuint*, int> BuildReportAccounts;
+        public readonly delegate* unmanaged<ulong, byte**, nuint*, int> BuildFinish;
+        public readonly delegate* unmanaged<ulong, void> BuildAbort;
+        public readonly delegate* unmanaged<byte*, nuint, byte**, nuint*, int> StoreAccounts;
+        private readonly delegate* unmanaged<byte*, nuint, void> _free;
 
-    [LibraryImport(Library)]
-    private static partial int arkiv_account(ulong handle, byte* address, out byte* outPtr, out nuint outLen);
+        /// <summary>Gives a returned buffer back to the module that allocated it; made once, so a call allocates no delegate.</summary>
+        private readonly Action<IntPtr, nuint> _release;
 
-    [LibraryImport(Library)]
-    private static partial int arkiv_call(ulong handle, byte* request, nuint requestLen, out byte* outPtr, out nuint outLen);
+        /// <exception cref="BadImageFormatException">The module lacks one of the functions.</exception>
+        public Exports(nint module, string library)
+        {
+            Open = (delegate* unmanaged<byte*, nuint, byte*, nuint, byte**, nuint*, int>)Export(module, library, "arkiv_open");
+            Close = (delegate* unmanaged<ulong, void>)Export(module, library, "arkiv_close");
+            _free = (delegate* unmanaged<byte*, nuint, void>)Export(module, library, "arkiv_free");
+            Head = (delegate* unmanaged<ulong, byte**, nuint*, int>)Export(module, library, "arkiv_head");
+            ExecuteBlock = (delegate* unmanaged<ulong, byte*, nuint, byte*, nuint, int, byte**, nuint*, int>)Export(module, library, "arkiv_execute_block");
+            Adopt = (delegate* unmanaged<ulong, byte*, byte**, nuint*, int>)Export(module, library, "arkiv_adopt");
+            Account = (delegate* unmanaged<ulong, byte*, byte**, nuint*, int>)Export(module, library, "arkiv_account");
+            Call = (delegate* unmanaged<ulong, byte*, nuint, byte**, nuint*, int>)Export(module, library, "arkiv_call");
+            Rpc = (delegate* unmanaged<ulong, byte*, nuint, byte*, nuint, ulong, byte**, nuint*, int>)Export(module, library, "arkiv_rpc");
+            PurgeKeys = (delegate* unmanaged<ulong, ulong, byte**, nuint*, int>)Export(module, library, "arkiv_purge_keys");
+            BuildBegin = (delegate* unmanaged<ulong, byte*, nuint, byte**, nuint*, int>)Export(module, library, "arkiv_build_begin");
+            BuildApply = (delegate* unmanaged<ulong, byte*, nuint, byte*, byte**, nuint*, int>)Export(module, library, "arkiv_build_apply");
+            BuildReportAccounts = (delegate* unmanaged<ulong, byte**, nuint*, int>)Export(module, library, "arkiv_build_report_accounts");
+            BuildFinish = (delegate* unmanaged<ulong, byte**, nuint*, int>)Export(module, library, "arkiv_build_finish");
+            BuildAbort = (delegate* unmanaged<ulong, void>)Export(module, library, "arkiv_build_abort");
+            StoreAccounts = (delegate* unmanaged<byte*, nuint, byte**, nuint*, int>)Export(module, library, "arkiv_store_accounts");
+            _release = Release;
+        }
 
-    [LibraryImport(Library)]
-    private static partial int arkiv_rpc(ulong handle, byte* method, nuint methodLen, byte* parameters, nuint parametersLen, ulong headNumber, out byte* outPtr, out nuint outLen);
+        private static nint Export(nint module, string library, string name) =>
+            NativeLibrary.TryGetExport(module, name, out nint address)
+                ? address
+                : throw new BadImageFormatException($"Arkiv's native library '{library}' reports ABI version {AbiVersion} but has no {name} export.", library);
 
-    [LibraryImport(Library)]
-    private static partial int arkiv_purge_keys(ulong handle, ulong block, out byte* outPtr, out nuint outLen);
+        private void Release(IntPtr ptr, nuint len) => _free((byte*)ptr, len);
 
-    [LibraryImport(Library)]
-    private static partial int arkiv_build_begin(ulong handle, byte* header, nuint headerLen, out byte* outPtr, out nuint outLen);
-
-    [LibraryImport(Library)]
-    private static partial int arkiv_build_apply(ulong session, byte* tx, nuint txLen, byte* sender, out byte* outPtr, out nuint outLen);
-
-    [LibraryImport(Library)]
-    private static partial int arkiv_build_report_accounts(ulong session, out byte* outPtr, out nuint outLen);
-
-    [LibraryImport(Library)]
-    private static partial int arkiv_build_finish(ulong session, out byte* outPtr, out nuint outLen);
-
-    [LibraryImport(Library)]
-    private static partial void arkiv_build_abort(ulong session);
-
-    [LibraryImport(Library)]
-    private static partial int arkiv_store_accounts(byte* dir, nuint dirLen, out byte* outPtr, out nuint outLen);
-
-    private static readonly Action<IntPtr, nuint> Free = static (ptr, len) => arkiv_free((byte*)ptr, len);
+        /// <summary>Copies the returned buffer out, gives it back to this module, and throws for any status but <see cref="ArkivStatus.Ok"/>.</summary>
+        public byte[] Take(int status, byte* ptr, nuint len) => ArkivNative.Take(status, (IntPtr)ptr, len, _release);
+    }
 
     private static void RequireLength(ReadOnlySpan<byte> value, int length, string what, string name)
     {
         if (value.Length != length) throw new ArgumentException($"{what} is {length} bytes, not {value.Length}.", name);
     }
-
-    /// <summary>Copies the returned buffer out, frees it, and throws for any status but <see cref="ArkivStatus.Ok"/>.</summary>
-    private static byte[] Take(int status, byte* ptr, nuint len) => Take(status, (IntPtr)ptr, len, Free);
 
     /// <summary>
     /// Copies the returned buffer out and throws for any status but <see cref="ArkivStatus.Ok"/>; <paramref name="free"/>
@@ -251,82 +378,28 @@ public static unsafe partial class ArkivNative
     /// <paramref name="directory"/>, created and seeded with genesis when empty; null opens an in-memory store.
     /// </summary>
     /// <returns><c>handle (8) ‖ genesis state root (32) ‖ genesis block hash (32)</c>.</returns>
-    /// <exception cref="DllNotFoundException">The library could not be loaded: the message names it and gives the loader's reason.</exception>
+    /// <exception cref="DllNotFoundException">
+    /// The library could not be loaded: the message names it and gives the loader's reason. This and the next apply to
+    /// every call into the library; the first call meets them.
+    /// </exception>
     /// <exception cref="BadImageFormatException">
-    /// The library is not one these bindings can use: it could not be loaded as a library, or it is of another ABI version
-    /// than <see cref="AbiVersion"/>, or it has no <c>arkiv_abi_version</c> export (it predates versioning). Nothing is
-    /// opened.
+    /// The library is not one these bindings can use: it could not be loaded as a library, it is of another ABI version
+    /// than <see cref="AbiVersion"/>, it has no <c>arkiv_abi_version</c> export (it predates versioning), or it lacks one
+    /// of the functions. Nothing is opened.
     /// </exception>
     public static byte[] Open(string genesisJson, string? directory)
     {
         byte[] genesis = Encoding.UTF8.GetBytes(genesisJson);
         byte[] dir = Encoding.UTF8.GetBytes(directory ?? string.Empty);
-        CheckAbi();
+        Exports native = Native();
         fixed (byte* g = genesis)
         fixed (byte* d = dir)
         {
-            int status = arkiv_open(g, (nuint)genesis.Length, d, (nuint)dir.Length, out byte* ptr, out nuint len);
-            return Take(status, ptr, len);
+            byte* ptr;
+            nuint len;
+            int status = native.Open(g, (nuint)genesis.Length, d, (nuint)dir.Length, &ptr, &len);
+            return native.Take(status, ptr, len);
         }
-    }
-
-    /// <summary>
-    /// Refuses a loaded library that is not of <see cref="AbiVersion"/>, and reports one that cannot be loaded with the
-    /// loader's reason. After the first successful check the loaded assembly does not check again.
-    /// </summary>
-    private static void CheckAbi()
-    {
-        if (_abiChecked) return;
-        uint? actual;
-        try
-        {
-            actual = arkiv_abi_version();
-        }
-        catch (EntryPointNotFoundException)
-        {
-            actual = null;
-        }
-        catch (Exception exception) when (exception is DllNotFoundException or BadImageFormatException)
-        {
-            string library = _libraryPath is { } path ? $"'{path}'" : $"the loader's search for {LibraryFileName}";
-            string message = $"Arkiv's native library could not be loaded from {library}: {LoaderReason(exception)}";
-            throw exception is BadImageFormatException ? new BadImageFormatException(message, _libraryPath, exception) : new DllNotFoundException(message, exception);
-        }
-        EnsureAbi(actual, _libraryPath ?? Library);
-        _abiChecked = true;
-    }
-
-    /// <summary>The loader's account of why the library did not load.</summary>
-    /// <remarks>
-    /// On Linux the runtime leaves the loader's reason (<c>dlerror</c>) out of the first failed load in a process. For a
-    /// <see cref="DllNotFoundException"/> over a configured library the loader is asked once more, directly, and gives its
-    /// reason; any other failure, or one of the runtime's own search, is reported as it came.
-    /// </remarks>
-    private static string LoaderReason(Exception exception)
-    {
-        if (exception is DllNotFoundException && _libraryPath is { } path)
-        {
-            try
-            {
-                NativeLibrary.Free(NativeLibrary.Load(path));
-            }
-            catch (DllNotFoundException again)
-            {
-                return again.Message.TrimEnd();
-            }
-        }
-        return exception.Message.TrimEnd();
-    }
-
-    /// <summary>
-    /// Throws unless <paramref name="actual"/>, the version <paramref name="library"/> reports (null when it has no
-    /// <c>arkiv_abi_version</c>, as libraries before versioning do not), is <see cref="AbiVersion"/>.
-    /// </summary>
-    internal static void EnsureAbi(uint? actual, string library)
-    {
-        if (actual == AbiVersion) return;
-        string found = actual is { } version ? $"is of ABI version {version}" : "has no arkiv_abi_version export (it predates versioning)";
-        throw new BadImageFormatException($"Arkiv's native library '{library}' {found}, but these bindings need ABI version {AbiVersion}.", library);
     }
 
     /// <summary>
@@ -334,7 +407,7 @@ public static unsafe partial class ArkivNative
     /// The close waits for nothing: a call still running on the chain, and a build begun on it until it is finished or
     /// aborted, keep the store open, which closes once the last of them ends.
     /// </summary>
-    public static void Close(ulong handle) => arkiv_close(handle);
+    public static void Close(ulong handle) => Native().Close(handle);
 
     /// <summary>The store's head.</summary>
     /// <returns>
@@ -344,8 +417,11 @@ public static unsafe partial class ArkivNative
     /// </returns>
     public static byte[] Head(ulong handle)
     {
-        int status = arkiv_head(handle, out byte* ptr, out nuint len);
-        return Take(status, ptr, len);
+        Exports native = Native();
+        byte* ptr;
+        nuint len;
+        int status = native.Head(handle, &ptr, &len);
+        return native.Take(status, ptr, len);
     }
 
     /// <summary>
@@ -372,11 +448,14 @@ public static unsafe partial class ArkivNative
     /// </remarks>
     public static byte[] ExecuteBlock(ulong handle, ReadOnlySpan<byte> blockRlp, ReadOnlySpan<byte> senders, ArkivApply apply)
     {
+        Exports native = Native();
         fixed (byte* b = blockRlp)
         fixed (byte* s = senders)
         {
-            int status = arkiv_execute_block(handle, b, (nuint)blockRlp.Length, s, (nuint)senders.Length, (int)apply, out byte* ptr, out nuint len);
-            return Take(status, ptr, len);
+            byte* ptr;
+            nuint len;
+            int status = native.ExecuteBlock(handle, b, (nuint)blockRlp.Length, s, (nuint)senders.Length, (int)apply, &ptr, &len);
+            return native.Take(status, ptr, len);
         }
     }
 
@@ -393,10 +472,13 @@ public static unsafe partial class ArkivNative
     {
         // The native side reads 32 bytes from the pointer, unchecked.
         RequireLength(blockHash, HashLength, "A block hash", nameof(blockHash));
+        Exports native = Native();
         fixed (byte* h = blockHash)
         {
-            int status = arkiv_adopt(handle, h, out byte* ptr, out nuint len);
-            Take(status, ptr, len);
+            byte* ptr;
+            nuint len;
+            int status = native.Adopt(handle, h, &ptr, &len);
+            native.Take(status, ptr, len);
         }
     }
 
@@ -407,10 +489,13 @@ public static unsafe partial class ArkivNative
     {
         // The native side reads 20 bytes from the pointer, unchecked.
         RequireLength(address, AddressLength, "An address", nameof(address));
+        Exports native = Native();
         fixed (byte* a = address)
         {
-            int status = arkiv_account(handle, a, out byte* ptr, out nuint len);
-            return Take(status, ptr, len);
+            byte* ptr;
+            nuint len;
+            int status = native.Account(handle, a, &ptr, &len);
+            return native.Take(status, ptr, len);
         }
     }
 
@@ -430,10 +515,13 @@ public static unsafe partial class ArkivNative
     /// </exception>
     public static byte[] Call(ulong handle, ReadOnlySpan<byte> requestJson)
     {
+        Exports native = Native();
         fixed (byte* r = requestJson)
         {
-            int status = arkiv_call(handle, r, (nuint)requestJson.Length, out byte* ptr, out nuint len);
-            return Take(status, ptr, len);
+            byte* ptr;
+            nuint len;
+            int status = native.Call(handle, r, (nuint)requestJson.Length, &ptr, &len);
+            return native.Take(status, ptr, len);
         }
     }
 
@@ -443,23 +531,32 @@ public static unsafe partial class ArkivNative
     {
         byte[] m = Encoding.UTF8.GetBytes(method);
         byte[] p = Encoding.UTF8.GetBytes(parametersJson);
+        Exports native = Native();
         fixed (byte* mp = m)
         fixed (byte* pp = p)
         {
-            int status = arkiv_rpc(handle, mp, (nuint)m.Length, pp, (nuint)p.Length, headNumber, out byte* ptr, out nuint len);
-            return Take(status, ptr, len);
+            byte* ptr;
+            nuint len;
+            int status = native.Rpc(handle, mp, (nuint)m.Length, pp, (nuint)p.Length, headNumber, &ptr, &len);
+            return native.Take(status, ptr, len);
         }
     }
 
-    /// <summary>Every account of the GolemDB store in <paramref name="directory"/>, which must not be open in this process.</summary>
+    /// <summary>
+    /// Every account of the GolemDB store in <paramref name="directory"/>, which must not be open in this process. The
+    /// library's version is checked first, as for every call, so a library these bindings refuse never opens the store.
+    /// </summary>
     /// <returns>20 bytes per account.</returns>
     public static byte[] StoreAccounts(string directory)
     {
         byte[] dir = Encoding.UTF8.GetBytes(directory);
+        Exports native = Native();
         fixed (byte* d = dir)
         {
-            int status = arkiv_store_accounts(d, (nuint)dir.Length, out byte* ptr, out nuint len);
-            return Take(status, ptr, len);
+            byte* ptr;
+            nuint len;
+            int status = native.StoreAccounts(d, (nuint)dir.Length, &ptr, &len);
+            return native.Take(status, ptr, len);
         }
     }
 
@@ -467,18 +564,24 @@ public static unsafe partial class ArkivNative
     /// <returns>32 bytes per key.</returns>
     public static byte[] PurgeKeys(ulong handle, ulong block)
     {
-        int status = arkiv_purge_keys(handle, block, out byte* ptr, out nuint len);
-        return Take(status, ptr, len);
+        Exports native = Native();
+        byte* ptr;
+        nuint len;
+        int status = native.PurgeKeys(handle, block, &ptr, &len);
+        return native.Take(status, ptr, len);
     }
 
     /// <summary>Opens a build of the block whose header (RLP) is given; its parent must be the head.</summary>
     /// <returns>A session for <see cref="BuildApply"/> and <see cref="BuildReportAccounts"/>, then <see cref="BuildFinish"/> or <see cref="BuildAbort"/>.</returns>
     public static ulong BuildBegin(ulong handle, ReadOnlySpan<byte> headerRlp)
     {
+        Exports native = Native();
         fixed (byte* h = headerRlp)
         {
-            int status = arkiv_build_begin(handle, h, (nuint)headerRlp.Length, out byte* ptr, out nuint len);
-            byte[] session = Take(status, ptr, len);
+            byte* ptr;
+            nuint len;
+            int status = native.BuildBegin(handle, h, (nuint)headerRlp.Length, &ptr, &len);
+            byte[] session = native.Take(status, ptr, len);
             return session.Length == sizeof(ulong)
                 ? BinaryPrimitives.ReadUInt64LittleEndian(session)
                 : throw new FormatException($"Arkiv's native library returned a build session of {session.Length} bytes, not {sizeof(ulong)}");
@@ -498,11 +601,14 @@ public static unsafe partial class ArkivNative
     {
         // The native side reads 20 bytes from the pointer, unchecked.
         RequireLength(sender, AddressLength, "A transaction sender", nameof(sender));
+        Exports native = Native();
         fixed (byte* t = tx)
         fixed (byte* s = sender)
         {
-            int status = arkiv_build_apply(session, t, (nuint)tx.Length, s, out byte* ptr, out nuint len);
-            return Take(status, ptr, len);
+            byte* ptr;
+            nuint len;
+            int status = native.BuildApply(session, t, (nuint)tx.Length, s, &ptr, &len);
+            return native.Take(status, ptr, len);
         }
     }
 
@@ -512,8 +618,11 @@ public static unsafe partial class ArkivNative
     /// </summary>
     public static void BuildReportAccounts(ulong session)
     {
-        int status = arkiv_build_report_accounts(session, out byte* ptr, out nuint len);
-        Take(status, ptr, len);
+        Exports native = Native();
+        byte* ptr;
+        nuint len;
+        int status = native.BuildReportAccounts(session, &ptr, &len);
+        native.Take(status, ptr, len);
     }
 
     /// <summary>Finishes a build and seals its state without committing it; the session ends.</summary>
@@ -523,10 +632,13 @@ public static unsafe partial class ArkivNative
     /// </returns>
     public static byte[] BuildFinish(ulong session)
     {
-        int status = arkiv_build_finish(session, out byte* ptr, out nuint len);
-        return Take(status, ptr, len);
+        Exports native = Native();
+        byte* ptr;
+        nuint len;
+        int status = native.BuildFinish(session, &ptr, &len);
+        return native.Take(status, ptr, len);
     }
 
     /// <summary>Abandons a build; the session ends.</summary>
-    public static void BuildAbort(ulong session) => arkiv_build_abort(session);
+    public static void BuildAbort(ulong session) => Native().BuildAbort(session);
 }

@@ -289,10 +289,10 @@ public sealed class ArkivNativeLoaderTests
     }
 
     /// <summary>
-    /// Codex's case, the ABI-3 side: the first call, with nothing configured, loads the library (here the package's own)
-    /// and every call keeps going to it. A late <see cref="ArkivNative.Configure"/> naming an older library is refused, and
-    /// a call made for the first time after it, which a library of ABI 2 or earlier would not have, still reaches the
-    /// library first loaded.
+    /// A late configuration after a library of this version was loaded: the first call, with nothing configured, loads
+    /// the library (here the package's own) and every call keeps going to it. A late
+    /// <see cref="ArkivNative.Configure"/> naming an older library is refused, and a call made for the first time after
+    /// it, which a library of ABI 2 or earlier would not have, still reaches the library first loaded.
     /// </summary>
     [TestCase(false)]
     [TestCase(true)]
@@ -324,9 +324,10 @@ public sealed class ArkivNativeLoaderTests
     }
 
     /// <summary>
-    /// Codex's case, the other side: the first call, with nothing configured, finds an older library beside the bindings
-    /// (the first place <c>Configure(null)</c> looks) and refuses it. A late <see cref="ArkivNative.Configure"/> naming the
-    /// right library is refused too, and every call keeps refusing the library first loaded, by its own name.
+    /// A late configuration after an older library was refused: the first call, with nothing configured, finds an older
+    /// library beside the bindings (the first place <c>Configure(null)</c> looks) and refuses it. A late
+    /// <see cref="ArkivNative.Configure"/> naming the right library is refused too, and every call keeps refusing the
+    /// library first loaded, by its own name.
     /// </summary>
     [TestCase(false)]
     [TestCase(true)]

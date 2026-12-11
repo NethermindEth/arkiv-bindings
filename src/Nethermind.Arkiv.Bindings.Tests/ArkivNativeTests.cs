@@ -161,7 +161,7 @@ public class ArkivNativeTests
 
     [Test]
     public void Using_a_library_that_does_not_exist_is_refused() =>
-        Assert.That(() => ArkivNative.UseLibrary(Path.Combine(Path.GetTempPath(), "no-such-arkiv-ffi.so")), Throws.TypeOf<FileNotFoundException>());
+        Assert.That(() => ArkivNative.Configure(Path.Combine(Path.GetTempPath(), "no-such-arkiv-ffi.so")), Throws.TypeOf<FileNotFoundException>());
 
     [TestCase(0)]
     [TestCase(19)]

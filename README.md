@@ -4,18 +4,18 @@
 [![Nethermind.Arkiv.Bindings](https://img.shields.io/nuget/v/Nethermind.Arkiv.Bindings)](https://www.nuget.org/packages/Nethermind.Arkiv.Bindings)
 
 .NET bindings for [Arkiv](https://github.com/Arkiv-Network/arkiv)'s executor and [GolemDB](https://github.com/Arkiv-Network/golemdb)
-state store, used by Nethermind's Arkiv plugin to run Arkiv database chains (Rabdi and the other GolemDB networks).
+state store, for use by Nethermind's Arkiv plugin to run Arkiv database chains (Rabdi and the other GolemDB networks).
 
 Arkiv runs no EVM for user transactions and keeps its whole state in GolemDB, whose commitment is the block header's
 state root, so a client of these chains has to run Arkiv's own code. `native/arkiv-ffi` is a small C ABI (Rust) over
-the crates `arkiv-reth` is built from, pinned to the release the network runs; `Nethermind.Arkiv.Bindings` is its
-P/Invoke layer and ships the built library for each platform.
+the crates `arkiv-reth` is built from, pinned to an Arkiv release (v1.0.0); `Nethermind.Arkiv.Bindings` is its .NET
+interop layer and ships the built library for each platform.
 
 | | |
 | --- | --- |
 | `native/arkiv-ffi` | The native library: open a chain over a GolemDB store, execute and commit blocks (or hold them uncommitted until adopted), `eth_call` and `arkiv_*` RPC at the head, build blocks, list a store's accounts |
 | `src/Nethermind.Arkiv.Bindings` | `ArkivNative`: the C ABI for .NET; the package, with `runtimes/<rid>/native/libarkiv_ffi.*` |
-| `src/Nethermind.Arkiv.Bindings.Tests` | Rabdi's genesis and blocks 1-700 executed through the bindings to their headers' state roots, built and called; the ABI version check and where the library is loaded from |
+| `src/Nethermind.Arkiv.Bindings.Tests` | Rabdi's genesis and blocks 1-700 executed through the bindings to their headers' state roots; builds of three of them and a call at a held block; the ABI version check, the choice of the library and where it is loaded from |
 
 How the store differs from an arkiv-reth node's: the state, and so every state root, is the same; the block rows
 arkiv-reth appends to each commit (header, transactions, receipts, outside the state root) are not written, since the
@@ -30,11 +30,13 @@ committed, and `ArkivNative.Adopt` commits it later, typically when its child ar
 executes over the same head meanwhile, and whichever is adopted commits while the other leaves no trace.
 
 The library has an ABI version (`arkiv_abi_version`, now 3) for its calls, wire formats and statuses; the bindings'
-`ArkivNative.AbiVersion` is the one they are written for. The first `ArkivNative.Open` refuses a library of another
-version, or one without the export, before any store opens, naming the library and the version needed. A host chooses
-the library with `ArkivNative.Configure` before the first call: a path, or with none the first library beside the
-bindings' assembly, in the application's base directory or beside the executable. Otherwise the runtime's search
-loads it, and failing that the package's own `runtimes/<rid>/native`.
+`ArkivNative.AbiVersion` is the one they are written for. The first call into the library loads it, checks its version
+and takes every function from that one module: a library of another version, or one without the export, is refused
+before any of its other functions runs (so before `Open` or `StoreAccounts` touches a store), naming the library and
+the version needed. The library is chosen once, by `ArkivNative.Configure` before the first call or else by the first
+call: a path, or with none the first library beside the bindings' assembly, in the application's base directory or
+beside the executable; with none there, the runtime's search, and failing that the package's own
+`runtimes/<rid>/native`. A later `Configure` naming another library is refused.
 
 Platforms: linux-x64, linux-arm64, osx-arm64, osx-x64. Not Windows: Arkiv's reth fork does not build there.
 

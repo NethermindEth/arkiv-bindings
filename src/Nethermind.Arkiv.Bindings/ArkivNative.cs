@@ -46,8 +46,10 @@ public sealed class ArkivNativeException(ArkivStatus status, string message) : E
 
 /// <summary>
 /// The C ABI of <c>libarkiv_ffi</c> (<c>native/arkiv-ffi</c>): Arkiv's own executor and GolemDB store, built from the
-/// Arkiv release this package's version names. Every buffer the library returns is copied out and freed here, so
-/// nothing native outlives a call; a failed call throws <see cref="ArkivNativeException"/>.
+/// Arkiv release this package's version names. A call that returns a status copies the library's output buffer out and
+/// gives it back to the library before it returns, so nothing native outlives it; a status other than
+/// <see cref="ArkivStatus.Ok"/> throws <see cref="ArkivNativeException"/>. Loading the library, choosing it and checking
+/// arguments fail with exceptions of their own, which each member names.
 /// </summary>
 /// <remarks>
 /// Integers in the byte layouts below are little-endian unless stated otherwise.
@@ -59,15 +61,18 @@ public sealed class ArkivNativeException(ArkivStatus status, string message) : E
 /// store; the error names the library and the version these bindings need, and every later call fails the same way.
 /// </para>
 /// <para>
-/// A handle is a number the library checks, not a pointer: an unknown, closed or twice-closed handle fails the call
-/// with <see cref="ArkivStatus.BadInput"/>. A call in progress keeps its chain alive through a concurrent
-/// <see cref="Close"/>, and so does a build until it is finished or aborted.
+/// A handle is a number the library checks, not a pointer: a call on an unknown or closed handle fails with
+/// <see cref="ArkivStatus.BadInput"/>, while <see cref="Close"/> ignores a handle that is already closed. A call in
+/// progress keeps its chain alive through a concurrent <see cref="Close"/>, and so does a build until it is finished or
+/// aborted.
 /// </para>
 /// <para>
 /// A commit or a hold (<see cref="ExecuteBlock"/> with <see cref="ArkivApply.Commit"/> or <see cref="ArkivApply.Hold"/>)
 /// and <see cref="Adopt"/> must not run concurrently with any other call on the same chain: they move the head that
-/// reads and executions run against. Everything else may run concurrently, dry runs and builds of the same block
-/// included.
+/// reads and executions run against. The calls on one build session must be ordered with its <see cref="BuildFinish"/>
+/// or <see cref="BuildAbort"/>: a finish while a <see cref="BuildApply"/> or <see cref="BuildReportAccounts"/> on the
+/// same session is still running fails with <see cref="ArkivStatus.BadInput"/> and ends the session. Everything else may
+/// run concurrently, dry runs and builds of the same block included.
 /// </para>
 /// </remarks>
 public static unsafe class ArkivNative
@@ -430,15 +435,18 @@ public static unsafe class ArkivNative
     /// </summary>
     /// <returns>
     /// The block's result: <c>state root (32) ‖ gas used (8) ‖ requests empty (1) ‖ receipts ‖ accounts written ‖
-    /// entities touched</c>, as <c>native/arkiv-ffi/src/wire.rs</c> lays it out. The accounts and entities are read from
-    /// the block's own state, so a held block reports what it will commit.
+    /// entities touched</c>, as <c>native/arkiv-ffi/src/wire.rs</c> lays it out. For a commit or a hold the accounts and
+    /// entities are read from the block's own state, so a held block reports what it will commit; a dry run leaves both
+    /// sections empty.
     /// </returns>
     /// <exception cref="ArkivNativeException">
     /// <see cref="ArkivStatus.StateRootMismatch"/> (the message is the root reached); <see cref="ArkivStatus.InvalidBlock"/>
-    /// when the block does not decode, a transaction was refused or execution failed; <see cref="ArkivStatus.NotOnHead"/>
-    /// when the block's parent is not the head; <see cref="ArkivStatus.BadInput"/> for a bad handle, a sender list that is
-    /// not 20 bytes per sender, or another <paramref name="apply"/>; <see cref="ArkivStatus.Internal"/> when execution that
-    /// ran a transaction sealed no state. Nothing is applied on any of them.
+    /// when the block does not decode or Arkiv's executor finds it invalid (a transaction it refuses included);
+    /// <see cref="ArkivStatus.NotOnHead"/> when the block's parent is not the head; <see cref="ArkivStatus.BadInput"/> for
+    /// a bad handle, a sender list that is not 20 bytes per sender or not one sender per transaction, or another
+    /// <paramref name="apply"/>; <see cref="ArkivStatus.Internal"/> for a local failure, not the block's: the executor's
+    /// own error, reading or committing the store, or an execution that ran a transaction and sealed no state. Nothing is
+    /// applied on any of them.
     /// </exception>
     /// <remarks>
     /// A block Arkiv charges nothing for (no transaction) changes no state and commits nothing, as on arkiv-reth; it
@@ -625,7 +633,7 @@ public static unsafe class ArkivNative
         native.Take(status, ptr, len);
     }
 
-    /// <summary>Finishes a build and seals its state without committing it; the session ends.</summary>
+    /// <summary>Finishes a build and seals its state without committing it; the session ends, whether or not it succeeds.</summary>
     /// <returns>
     /// The block's result, laid out as <see cref="ExecuteBlock"/>'s, whose root the block's header must carry: with the
     /// accounts the block wrote when <see cref="BuildReportAccounts"/> asked for them, and no entities.
@@ -639,6 +647,6 @@ public static unsafe class ArkivNative
         return native.Take(status, ptr, len);
     }
 
-    /// <summary>Abandons a build; the session ends.</summary>
+    /// <summary>Abandons a build; the session ends. An unknown or finished session is ignored.</summary>
     public static void BuildAbort(ulong session) => Native().BuildAbort(session);
 }

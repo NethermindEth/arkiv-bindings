@@ -455,7 +455,7 @@ public sealed class ArkivNativeLoaderTests
             {
                 Assert.That(refused, Is.TypeOf<BadImageFormatException>());
                 Assert.That((refused as BadImageFormatException)?.FileName, Is.EqualTo(Path.GetFullPath(older)));
-                Assert.That(refused?.Message, Does.Contain($"but these bindings need ABI version {ArkivNative.AbiVersion}"));
+                Assert.That(refused?.Message ?? string.Empty, Does.Contain($"but these bindings need ABI version {ArkivNative.AbiVersion}"));
                 Assert.That(Directory.EnumerateFileSystemEntries(store).Select(Path.GetFileName), Is.Empty, "the store was not touched");
             }
         }

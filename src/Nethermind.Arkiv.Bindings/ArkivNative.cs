@@ -82,6 +82,7 @@ public static unsafe partial class ArkivNative
     /// <returns><c>handle (u64) | genesis state root (32) | genesis block hash (32)</c></returns>
     public static byte[] Open(string genesisJson, string? directory)
     {
+        if (directory is not null) ArgumentException.ThrowIfNullOrEmpty(directory);
         EnsureLoaded();
         byte[] genesis = Encoding.UTF8.GetBytes(genesisJson);
         byte[] dir = Encoding.UTF8.GetBytes(directory ?? string.Empty);
@@ -205,6 +206,8 @@ public static unsafe partial class ArkivNative
     /// <returns><c>commit (u64) | state root (32) | rows (u64) | bytes (u64)</c></returns>
     public static byte[] ExportState(string directory, string file, long[]? control)
     {
+        ArgumentException.ThrowIfNullOrEmpty(directory);
+        ArgumentException.ThrowIfNullOrEmpty(file);
         if (control is not null) ArgumentOutOfRangeException.ThrowIfNotEqual(control.Length, ControlLength);
         EnsureLoaded();
         byte[] dir = Encoding.UTF8.GetBytes(directory);
@@ -233,6 +236,8 @@ public static unsafe partial class ArkivNative
     /// <returns><c>commit (u64)</c>, then of each account: <c>address (20) | balance (32, big-endian) | nonce (u64)</c></returns>
     public static byte[] ImportState(string genesisJson, string file, string directory, ReadOnlySpan<byte> blockHash, ReadOnlySpan<byte> stateRoot, long[]? control)
     {
+        ArgumentException.ThrowIfNullOrEmpty(file);
+        ArgumentException.ThrowIfNullOrEmpty(directory);
         ArgumentOutOfRangeException.ThrowIfNotEqual(blockHash.Length, HashLength);
         ArgumentOutOfRangeException.ThrowIfNotEqual(stateRoot.Length, HashLength);
         if (control is not null) ArgumentOutOfRangeException.ThrowIfNotEqual(control.Length, ControlLength);

@@ -196,10 +196,23 @@ public class ArkivNativeTests
             Assert.That(() => ArkivNative.Account(_handle, 0, new byte[length]), Throws.InstanceOf<ArgumentException>());
             Assert.That(() => ArkivNative.Adopt(_handle, new byte[length]), Throws.InstanceOf<ArgumentException>());
             Assert.That(() => ArkivNative.BuildApply(0, [], new byte[length]), Throws.InstanceOf<ArgumentException>());
-            Assert.That(() => ArkivNative.ImportState("", "", "", new byte[length], new byte[32], null), Throws.InstanceOf<ArgumentException>());
-            Assert.That(() => ArkivNative.ImportState("", "", "", new byte[32], new byte[length], null), Throws.InstanceOf<ArgumentException>());
-            Assert.That(() => ArkivNative.ImportState("", "", "", new byte[32], new byte[32], new long[length]), Throws.InstanceOf<ArgumentException>());
-            Assert.That(() => ArkivNative.ExportState("", "", new long[length]), Throws.InstanceOf<ArgumentException>());
+            Assert.That(() => ArkivNative.ImportState("", "file", "directory", new byte[length], new byte[32], null), Throws.InstanceOf<ArgumentOutOfRangeException>());
+            Assert.That(() => ArkivNative.ImportState("", "file", "directory", new byte[32], new byte[length], null), Throws.InstanceOf<ArgumentOutOfRangeException>());
+            Assert.That(() => ArkivNative.ImportState("", "file", "directory", new byte[32], new byte[32], new long[length]), Throws.InstanceOf<ArgumentOutOfRangeException>());
+            Assert.That(() => ArkivNative.ExportState("directory", "file", new long[length]), Throws.InstanceOf<ArgumentOutOfRangeException>());
+        }
+    }
+
+    [Test]
+    public void An_empty_path_is_refused()
+    {
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(() => ArkivNative.Open(Genesis, ""), Throws.ArgumentException);
+            Assert.That(() => ArkivNative.ExportState("", "file", null), Throws.ArgumentException);
+            Assert.That(() => ArkivNative.ExportState("directory", "", null), Throws.ArgumentException);
+            Assert.That(() => ArkivNative.ImportState(Genesis, "", "directory", new byte[32], new byte[32], null), Throws.ArgumentException);
+            Assert.That(() => ArkivNative.ImportState(Genesis, "file", "", new byte[32], new byte[32], null), Throws.ArgumentException);
         }
     }
 

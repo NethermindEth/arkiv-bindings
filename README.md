@@ -8,6 +8,8 @@ C# bindings for [Arkiv](https://github.com/Arkiv-Network/arkiv)'s block executor
 `native/arkiv-ffi`, is a C interface over the crates of Arkiv v1.0.0.
 
 ```csharp
+using System.Buffers.Binary;
+using System.Numerics;
 using Nethermind.Arkiv.Native;
 
 byte[] opened = ArkivNative.Open(File.ReadAllText("genesis.json"), "store");
@@ -53,8 +55,8 @@ trusted-publishing policy for `test-publish.yml` on int.nugettest.org or nuget.o
    `native/arkiv-ffi/Cargo.toml` and generate the notices again.
 2. Run **Build libarkiv_ffi** with *Create a pull request*, and merge the pull request with the libraries it opens. No
    check starts on it by itself: close and reopen it to start them.
-3. Run **Test / Publish** on `main` with *Staging*, then with *Production*. It tests the committed libraries on their
-   platforms and refuses ones built from other source.
+3. Run **Test / Publish** on `main` with *Staging*, then on the same commit with *Production*. It tests the committed
+   libraries on their platforms and refuses ones built from other source.
 
 ## License
 

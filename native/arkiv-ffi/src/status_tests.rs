@@ -308,9 +308,8 @@ fn a_block_whose_state_was_not_sealed_is_a_local_failure() {
     assert_eq!(node.head().unwrap().1, target.header.hash_slow());
 }
 
-/// A failed seal is not answered by another execution's. A sibling held at the same height with the same
-/// senders and nonces has the same execution key in the node's registry, and its branch must not stand in for the
-/// state of a block that sealed none.
+/// A failed seal is not answered by another execution's. A sibling held at the same height with the same senders and
+/// nonces has the same execution key, and its branch must not stand in for the state of a block that sealed none.
 #[test]
 fn a_failed_seal_does_not_borrow_a_held_siblings_state() {
     let node = Node::open(RABDI_GENESIS, None).unwrap();
@@ -332,7 +331,63 @@ fn a_failed_seal_does_not_borrow_a_held_siblings_state() {
     assert_eq!(node.head().unwrap().1, block.header.hash_slow());
 }
 
-/// The control for the two above: a block without transactions seals nothing by design (Arkiv charges nothing) and
+/// The branch a block sealed lasts as long as the block is held: a refused block or a dry run leaves none in the store.
+#[test]
+fn a_block_that_is_not_held_leaves_no_branch() {
+    let node = Node::open(RABDI_GENESIS, None).unwrap();
+    let (block, senders) = rabdi_blocks().into_iter().next().unwrap();
+    let branch_exists = || node.store.branch_info(sealed::last_sealed().expect("the execution sealed").0).is_ok();
+    let mut refused = block.clone();
+    refused.header.state_root = B256::repeat_byte(7);
+    for apply in [Apply::DryRun, Apply::Hold, Apply::Commit] {
+        assert_eq!(node.execute_block(refused.clone(), senders.clone(), apply).unwrap_err().0, Status::StateRootMismatch);
+        assert!(!branch_exists(), "refused, {apply:?}");
+    }
+    node.execute_block(block.clone(), senders.clone(), Apply::DryRun).unwrap();
+    assert!(!branch_exists(), "a dry run");
+    node.execute_block(block.clone(), senders, Apply::Hold).unwrap();
+    assert!(branch_exists(), "held");
+    node.adopt(block.header.hash_slow()).unwrap();
+    assert!(!branch_exists(), "adopted");
+}
+
+/// A commit that fails takes the block's sealed branch with it, so the block is no longer held, for a call as for another
+/// adoption. Its sibling still is, and the block executes again once the fault is gone.
+#[test]
+fn a_block_whose_adoption_failed_is_not_held() {
+    let node = Node::open(RABDI_GENESIS, None).unwrap();
+    let (block, senders) = rabdi_blocks().into_iter().next().unwrap();
+    let mut sibling = block.clone();
+    sibling.header.extra_data = Bytes::from_static(b"a sibling");
+    let (hash, sibling_hash) = (block.header.hash_slow(), sibling.header.hash_slow());
+    let genesis = node.head().unwrap();
+    let call = |held: B256| {
+        let request = serde_json::json!({
+            "from": Address::ZERO, "to": Address::repeat_byte(0x11), "gas": block.header.gas_limit, "blockNumber": block.header.number,
+            "timestamp": block.header.timestamp, "baseFee": block.header.base_fee_per_gas, "blockGasLimit": block.header.gas_limit, "heldBlockHash": held,
+        });
+        node.call(genesis.0, &serde_json::from_value(request).unwrap()).map(|result| result.status).map_err(|(status, _)| status)
+    };
+
+    // Held twice, it is not held once more after the failure.
+    for block in [&block, &block, &sibling] {
+        node.execute_block(block.clone(), senders.clone(), Apply::Hold).unwrap();
+    }
+    assert_eq!((call(hash), call(sibling_hash)), (Ok("success"), Ok("success")));
+    sealed::fail_commits(true);
+    let failed = node.adopt(hash);
+    sealed::fail_commits(false);
+    assert_eq!(failed.unwrap_err().0, Status::Internal);
+    assert_eq!(node.head().unwrap(), genesis);
+    assert_eq!((call(hash), call(sibling_hash)), (Err(Status::NotOnHead), Ok("success")));
+    assert_eq!(node.adopt(hash).unwrap_err().0, Status::NotOnHead);
+
+    node.execute_block(block.clone(), senders, Apply::Commit).unwrap();
+    assert_eq!(node.head().unwrap().1, hash);
+    assert_eq!(node.adopt(sibling_hash).unwrap_err().0, Status::NotOnHead, "dropped by the adoption");
+}
+
+/// The control for the failed seals: a block without transactions seals nothing by design (Arkiv charges nothing) and
 /// keeps the header's root, seals failing or not.
 #[test]
 fn a_block_without_transactions_needs_no_seal() {

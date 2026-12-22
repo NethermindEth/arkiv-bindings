@@ -27,12 +27,19 @@ pub fn last_sealed() -> Option<(BranchId, [u8; 32])> {
 #[cfg(test)]
 thread_local! {
     static FAIL_SEALS: ThreadCell<bool> = const { ThreadCell::new(false) };
+    static FAIL_COMMITS: ThreadCell<bool> = const { ThreadCell::new(false) };
 }
 
 /// Tests only: make every seal on this thread fail, as a store fault does.
 #[cfg(test)]
 pub fn fail_seals(fail: bool) {
     FAIL_SEALS.set(fail);
+}
+
+/// Tests only: make every commit on this thread fail, as a write error does.
+#[cfg(test)]
+pub fn fail_commits(fail: bool) {
+    FAIL_COMMITS.set(fail);
 }
 
 /// A store that records each seal on the sealing thread and is otherwise the store it wraps.
@@ -144,6 +151,10 @@ impl Store for SealWatch {
 
 impl StoreExt for SealWatch {
     fn commit_tagged(&self, root: BranchId, tag: [u8; 32]) -> Result<CommitId, StoreError> {
+        #[cfg(test)]
+        if FAIL_COMMITS.get() {
+            return Err(StoreError::Internal);
+        }
         self.0.commit_tagged(root, tag)
     }
 

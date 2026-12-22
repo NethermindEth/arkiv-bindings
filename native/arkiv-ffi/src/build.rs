@@ -10,14 +10,12 @@ use std::thread;
 
 use alloy_primitives::{Address, B256};
 use arkiv_bindings::{MAX_PURGE_KEYS, PURGE_GAS_LIMIT};
-use arkiv_interfaces::gas::{OpCost, purge_cost};
+use arkiv_interfaces::gas::purge_cost;
 use arkiv_interfaces::entity::AttributeType;
 use arkiv_interfaces::query::{AnnotKey, AnnotVal, BuiltIn, Direction, OrderBy, Query, ValueRange};
 use arkiv_interfaces::store::Sort;
-use arkiv_reth_executor::ArkivEvmFactory;
 use arkiv_reth_rpc::store_reads;
 use arkiv_reth_statemanager::{BlockSeals, ExecutionKey};
-use reth_ethereum::evm::EthEvmConfig;
 use reth_ethereum::evm::revm::State;
 use reth_ethereum::primitives::{Recovered, SealedBlock};
 use reth_ethereum::{Block, TransactionSigned};
@@ -89,11 +87,8 @@ impl Node {
         if head_tag != header.parent_hash {
             return Err((Status::NotOnHead, format!("block {} builds on {}, the store's head is {head_tag}", header.number, header.parent_hash)));
         }
-        // The session seals into a registry of its own: discarding its branch must not touch another build's at the
-        // same height (the node's registry drops every candidate at a height when one is adopted or discarded).
         let seals = Arc::new(BlockSeals::new());
-        let evm_config =
-            EthEvmConfig::new_with_evm_factory(self.spec.clone(), ArkivEvmFactory::new(self.store.clone(), seals.clone(), OpCost::FromStore));
+        let evm_config = crate::evm_config(&self.spec, &self.store, seals.clone());
         let genesis_db = self.genesis_db.clone();
         let (commands, inbox) = mpsc::channel::<Command>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();

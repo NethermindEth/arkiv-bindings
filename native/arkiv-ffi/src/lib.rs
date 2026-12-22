@@ -16,9 +16,9 @@
 //! The host executes and adopts the blocks of one chain one at a time. The reads [`arkiv_account`], [`arkiv_call`] and
 //! [`arkiv_rpc`] may run beside that, beside builds and beside each other. GolemDB gives every operation its own
 //! snapshot, so a read blocks no commit and no commit blocks a read; a read whose commit is no longer the head ends as
-//! [`Status::NotOnHead`]. The locks a read shares with the writers (the handle registry, the held and the unchanged
-//! blocks) are taken for a lookup and never while the store works. A read seals nothing, so it touches neither the seal
-//! registry nor [`sealed`]'s record, which is per thread. A read in progress keeps the pages of its snapshot from being
+//! [`Status::NotOnHead`]. The locks a read shares with the writers (the handle registry, the held blocks and the
+//! unchanged one) are taken for a lookup and never while the store executes or commits. A read seals nothing, so it does
+//! not touch [`sealed`]'s record, which is per thread. A read in progress keeps the pages of its snapshot from being
 //! reused, so the store's file can grow meanwhile.
 
 use std::collections::HashMap;
@@ -99,33 +99,33 @@ pub enum Apply {
 }
 
 /// A block executed with [`Apply::Hold`] and not yet adopted.
-#[derive(Clone, Copy)]
 struct Held {
     height: u64,
     hash: B256,
     parent: B256,
     root: B256,
-    /// Whether its execution sealed a branch; one that changed nothing has none to commit.
-    sealed: bool,
+    /// The registry its execution sealed into, whose branch is discarded with it. `None` for a block that changed
+    /// nothing, which has none to commit.
+    seals: Option<Arc<BlockSeals>>,
 }
 
 /// One opened chain: its spec, its store and the executor configuration over them.
 pub struct Node {
     spec: Arc<ArkivChainSpec>,
     store: HostStore,
-    seals: Arc<BlockSeals>,
+    /// The executor of calls, which seal nothing.
     evm_config: EthEvmConfig<ArkivChainSpec, ArkivEvmFactory>,
     /// The genesis allocation as reth's database holds it. reth's own database is never written on an Arkiv node,
     /// so every block's system calls run over exactly this, and so do ours.
     genesis_db: CacheDB<EmptyDB>,
     genesis_hash: B256,
     genesis_root: B256,
-    /// Blocks applied since the store's head commit that changed nothing (no transaction Arkiv charged for), in
-    /// order. arkiv-reth commits nothing for them, and neither may this (any commit moves GolemDB's root), so they
-    /// are held here: the latest is the head the next block builds on. Cleared by the next commit; not persisted, so
-    /// after a restart the host re-applies them from the store's head block, which costs nothing.
-    unchanged_blocks: Mutex<Vec<B256>>,
-    /// Blocks executed over the head and held for [`Node::adopt`]; their sealed branches sit in `seals`.
+    /// The latest of the blocks applied since the store's head commit, which changed nothing (no transaction Arkiv
+    /// charged for). arkiv-reth commits nothing for such a block, and neither may this (any commit moves GolemDB's
+    /// root), so it is kept here as the head the next block builds on. Cleared by the next commit; not persisted, so
+    /// after a restart the host re-applies these blocks from the store's head block, which costs nothing.
+    unchanged_block: Mutex<Option<B256>>,
+    /// Blocks executed over the head and held for [`Node::adopt`].
     held: Mutex<Vec<Held>>,
     reads: ReadSlots,
 }
@@ -168,11 +168,9 @@ impl Node {
         let stored_root = store.commit_hash(tagged).map_err(|e| eyre::eyre!("genesis root: {e:?}"))?;
         eyre::ensure!(stored_root == genesis_root.0, "the store's genesis root is not this chain's");
 
-        let seals = Arc::new(BlockSeals::new());
-        let evm_config =
-            EthEvmConfig::new_with_evm_factory(spec.clone(), ArkivEvmFactory::new(store.clone(), seals.clone(), OpCost::FromStore));
+        let evm_config = evm_config(&spec, &store, Arc::default());
         let genesis_db = genesis_database(&spec);
-        Ok(Self { spec, store, seals, evm_config, genesis_db, genesis_hash, genesis_root, unchanged_blocks: Mutex::default(), held: Mutex::default(), reads: ReadSlots::default() })
+        Ok(Self { spec, store, evm_config, genesis_db, genesis_hash, genesis_root, unchanged_block: Mutex::default(), held: Mutex::default(), reads: ReadSlots::default() })
     }
 
     /// The head: the store's head commit number, the latest block applied (the block that commit is tagged with,
@@ -188,7 +186,7 @@ impl Node {
         let head = self.store.head();
         let tag = B256::from(self.store.tag_of(head).map_err(|e| eyre::eyre!("tag_of: {e:?}"))?.unwrap_or_default());
         let root = self.store.commit_hash(head).map_err(|e| eyre::eyre!("commit_hash: {e:?}"))?;
-        let latest = self.unchanged_blocks.lock().expect("unchanged blocks poisoned").last().copied().unwrap_or(tag);
+        let latest = self.unchanged_block.lock().expect("unchanged block poisoned").unwrap_or(tag);
         Ok((head.0, latest, B256::from(root), tag))
     }
 
@@ -196,12 +194,13 @@ impl Node {
     ///
     /// A block Arkiv charges nothing for (no transaction; Arkiv's own blocks always carry the protocol purge) leaves
     /// no sealed state. arkiv-reth then takes the header's root as it is and commits nothing; so does this, and the
-    /// block becomes the head the next one builds on (see `unchanged_blocks`).
+    /// block becomes the head the next one builds on (see `unchanged_block`).
     ///
     /// The result reports the accounts and entities the block wrote as the block's own state holds them: its sealed
     /// branch, which is what commits, so a held block reports the same as a committed one.
     ///
-    /// A dry run seals into a registry of its own, so several may run at once.
+    /// Every execution seals into a registry of its own, so several dry runs may run at once, and the branch of a block
+    /// that is not held is discarded with the registry.
     pub fn execute_block(&self, block: Block, senders: Vec<Address>, apply: Apply) -> Result<wire::BlockResult, (Status, String)> {
         let header = &block.header;
         let (_, head_tag, _) = self.head().map_err(internal)?;
@@ -220,12 +219,8 @@ impl Node {
         let recovered: Vec<Recovered<TransactionSigned>> =
             sealed.body().transactions.iter().zip(&senders).map(|(tx, sender)| Recovered::new_unchecked(tx.clone(), *sender)).collect();
 
-        // A dry run seals into a registry of its own: its branch goes with it, and no other execution's seal does.
-        let evm_config = if apply == Apply::DryRun {
-            EthEvmConfig::new_with_evm_factory(self.spec.clone(), ArkivEvmFactory::new(self.store.clone(), Arc::new(BlockSeals::new()), OpCost::FromStore))
-        } else {
-            self.evm_config.clone()
-        };
+        let seals = Arc::new(BlockSeals::new());
+        let evm_config = evm_config(&self.spec, &self.store, seals.clone());
         sealed::clear_last_sealed();
         let mut state = State::builder().with_database(self.genesis_db.clone()).with_bundle_update().build();
         let execution = {
@@ -250,16 +245,14 @@ impl Node {
             }
         };
 
-        // The block's state is the branch this execution sealed, as this thread saw it seal (`sealed.rs`). The registry
-        // is not asked: the executor logs a failed seal and goes on, and an earlier candidate with the same senders and
-        // nonces at this height would still answer for the block's execution key. Arkiv charges every transaction it
+        // The block's state is the branch this execution sealed, as this thread saw it seal (`sealed.rs`): the registry
+        // does not give out the branch. The executor logs a failed seal and goes on. Arkiv charges every transaction it
         // executes, so only a block without one seals nothing; arkiv-reth then takes the header's root as it is.
         let fresh = sealed::last_sealed();
         if fresh.is_none() && !recovered.is_empty() {
             return Err((Status::Internal, format!("block {height}: its execution sealed no state")));
         }
-        let sealed_root = fresh.map(|(_, root)| B256::from(root));
-        let root = sealed_root.unwrap_or(expected_root);
+        let root = fresh.map_or(expected_root, |(_, root)| B256::from(root));
         let mut result = wire::BlockResult {
             state_root: root,
             gas_used: execution.gas_used,
@@ -268,7 +261,6 @@ impl Node {
             accounts: Vec::new(),
             entities: Vec::new(),
         };
-        // A branch sealed to another root is never adopted: the next adoption at this height or above drops it.
         if root != expected_root {
             return Err((Status::StateRootMismatch, wire::encode_mismatch(root)));
         }
@@ -289,52 +281,48 @@ impl Node {
             result.entities.push((entity_key, snapshot));
         }
 
-        self.held.lock().expect("held blocks poisoned").push(Held {
-            height,
-            hash: sealed.hash(),
-            parent: sealed.header().parent_hash,
-            root,
-            sealed: sealed_root.is_some(),
-        });
+        let hash = sealed.hash();
+        {
+            let mut held = self.held.lock().expect("held blocks poisoned");
+            held.retain(|b| b.hash != hash);
+            held.push(Held { height, hash, parent: sealed.header().parent_hash, root, seals: fresh.map(|_| seals) });
+        }
         if apply == Apply::Commit {
-            self.adopt(sealed.hash())?;
+            self.adopt(hash)?;
         }
         Ok(result)
     }
 
     /// Commit held block `hash`: it becomes the store's head, and every other block held at its height or below is
     /// dropped. [`Status::NotOnHead`] when the block is not held over the current head (never executed with
-    /// [`Apply::Hold`], dropped by an earlier adoption, or held before a restart); the host then executes it again.
+    /// [`Apply::Hold`], dropped by an earlier adoption, or held before a restart). A failed commit ends the block's hold
+    /// and leaves the others. After either the host executes the block again.
     pub fn adopt(&self, hash: B256) -> Result<(), (Status, String)> {
         let (_, head_tag, _) = self.head().map_err(internal)?;
-        // Not held while the store commits: a call at a held block takes this lock too.
-        let held = self.held.lock().expect("held blocks poisoned").iter().find(|b| b.hash == hash).copied();
-        let Some(Held { height, root, parent, sealed, .. }) = held else {
-            return Err((Status::NotOnHead, format!("block {hash} is not held")));
-        };
-        if parent != head_tag {
-            return Err((Status::NotOnHead, format!("block {hash} is held over {parent}, the store's head is {head_tag}")));
-        }
-        let drop_held = || self.held.lock().expect("held blocks poisoned").retain(|b| b.height > height);
-        if sealed {
-            let committed = self
-                .seals
-                .adopt(&self.store, height, hash.0, root.0, &[])
-                .map_err(|e| (Status::Internal, format!("commit block {height}: {e:?}")))?;
-            self.seals.finish_adoption(hash.0);
-            if committed.is_none() {
-                drop_held();
-                return Err((Status::NotOnHead, format!("block {hash}'s sealed state was dropped")));
+        // The lock is not held while the store commits: a call at a held block takes it too.
+        let Held { height, root, seals, .. } = {
+            let mut held = self.held.lock().expect("held blocks poisoned");
+            let Some(at) = held.iter().position(|b| b.hash == hash) else {
+                return Err((Status::NotOnHead, format!("block {hash} is not held")));
+            };
+            let parent = held[at].parent;
+            if parent != head_tag {
+                return Err((Status::NotOnHead, format!("block {hash} is held over {parent}, the store's head is {head_tag}")));
             }
-            self.unchanged_blocks.lock().expect("unchanged blocks poisoned").clear();
-        } else {
-            // Nothing to commit; still, the losers at this height go, as an adoption drops them. An adoption against a
-            // root no candidate has drops every candidate at or below `height` and commits nothing.
-            let _ = self.seals.adopt(&self.store, height, [0xff; 32], [0xff; 32], &[]);
-            self.seals.finish_adoption(hash.0);
-            self.unchanged_blocks.lock().expect("unchanged blocks poisoned").push(hash);
-        }
-        drop_held();
+            held.remove(at)
+        };
+        let unchanged = match seals {
+            Some(seals) => {
+                seals
+                    .adopt(&self.store, height, hash.0, root.0, &[])
+                    .map_err(|e| (Status::Internal, format!("commit block {height}: {e:?}")))?
+                    .ok_or_else(|| (Status::Internal, format!("block {hash} has no sealed state")))?;
+                None
+            }
+            None => Some(hash),
+        };
+        *self.unchanged_block.lock().expect("unchanged block poisoned") = unchanged;
+        self.held.lock().expect("held blocks poisoned").retain(|b| b.height > height);
         Ok(())
     }
 
@@ -536,6 +524,11 @@ fn touched_entities(block: &SealedBlock<Block>, receipts: &[reth_ethereum::Recei
     keys.sort();
     keys.dedup();
     keys
+}
+
+/// Arkiv's executor over `store`, sealing into `seals`.
+fn evm_config(spec: &Arc<ArkivChainSpec>, store: &HostStore, seals: Arc<BlockSeals>) -> EthEvmConfig<ArkivChainSpec, ArkivEvmFactory> {
+    EthEvmConfig::new_with_evm_factory(spec.clone(), ArkivEvmFactory::new(store.clone(), seals, OpCost::FromStore))
 }
 
 /// reth's database on an Arkiv node: the genesis allocation, which it never writes after.
@@ -781,8 +774,8 @@ pub unsafe extern "C" fn arkiv_execute_block(
 }
 
 /// Commit block `hash` (32 bytes), held by [`arkiv_execute_block`]: it becomes the store's head, and every other block
-/// held at its height or below is dropped. [`Status::NotOnHead`] when it is not held over the store's head; the host
-/// then executes it again. The output is empty.
+/// held at its height or below is dropped. [`Status::NotOnHead`] when it is not held over the store's head. A failed
+/// commit ([`Status::Internal`]) ends the hold. After either the host executes the block again. The output is empty.
 ///
 /// # Safety
 /// `hash` must be 32 readable bytes, or null.

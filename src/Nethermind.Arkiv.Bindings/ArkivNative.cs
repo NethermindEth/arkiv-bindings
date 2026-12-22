@@ -210,9 +210,10 @@ public static unsafe partial class ArkivNative
     /// store opens at the block <paramref name="blockHash"/>, whose header has <paramref name="stateRoot"/>.
     /// </summary>
     /// <remarks>
-    /// A file that is not that state fails with <see cref="ArkivStatus.BadInput"/>. After any failure the directory does not
-    /// open as a store; delete it. <paramref name="control"/> is as for <see cref="ExportState"/>, but a row counts each time
-    /// it is read or written, which is several times for most.
+    /// A file that is not that state fails with <see cref="ArkivStatus.BadInput"/>. What a failed import wrote does not open
+    /// as a store and can be deleted; a directory that is not empty is refused and left as it is.
+    /// <paramref name="control"/> is as for <see cref="ExportState"/>, but a row counts each time it is read or written,
+    /// which is several times for most.
     /// </remarks>
     /// <returns><c>commit (u64)</c>, then of each account: <c>address (20) | balance (32, big-endian) | nonce (u64)</c></returns>
     public static byte[] ImportState(string genesisJson, string file, string directory, ReadOnlySpan<byte> blockHash, ReadOnlySpan<byte> stateRoot, long* control)

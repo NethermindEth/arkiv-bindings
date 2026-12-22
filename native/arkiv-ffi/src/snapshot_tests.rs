@@ -12,7 +12,8 @@ use golemdb_merkle::{Keccak256Hasher, RootRef};
 use golemdb_storage::{MemoryStore, ReadCursor, ReadTransaction, Store as _, Table, WriteTransaction};
 use golemdb_storage_mdbx::MdbxStore;
 use std::collections::BTreeMap;
-use std::os::unix::fs::FileExt as _;
+use std::fs::Permissions;
+use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicI64;
 
@@ -225,8 +226,27 @@ fn a_file_that_is_not_the_state_is_refused() {
     assert_eq!(occupied("").unwrap_err().0, Status::Internal, "a directory that holds something");
     assert_eq!(import(RABDI_GENESIS, &scratch.0.join("missing"), &scratch.0.join("store"), *block, *root, Control::default()).unwrap_err().0, Status::Internal);
     assert_eq!(export(&scratch.0, &scratch.0.join("out"), Control::default()).unwrap_err().0, Status::Internal, "a directory without a store");
+    let blake3 = RABDI_GENESIS.replace("\"keccak-256\"", "\"blake3\"");
+    let (status, message) = import(&blake3, &path, &scratch.0.join("store"), *block, *root, Control::default()).unwrap_err();
+    assert!(status == Status::Internal && message.contains("hash function"), "a chain with another hash function: {message}");
+    assert!(!scratch.0.join("store").exists());
     occupied("store").unwrap();
     assert_eq!(export(&scratch.0.join("store"), &path, Control::default()).unwrap_err().0, Status::Internal, "a file that exists");
+}
+
+/// Files can be made in such a directory, so the import would take the store in it for its own. Root lists it all the
+/// same, and finds that it is not empty.
+#[test]
+fn a_store_in_a_directory_that_cannot_be_listed_stays() {
+    let (state, root, block) = &*RECORDED;
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("store");
+    let head = open(&dir).unwrap().head().unwrap();
+    std::fs::set_permissions(&dir, Permissions::from_mode(0o300)).unwrap();
+    let result = import(RABDI_GENESIS, &scratch.file("state", state), &dir, *block, *root, Control::default());
+    std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result.unwrap_err().0, Status::Internal);
+    assert_eq!(open(&dir).unwrap().head().unwrap(), head);
 }
 
 /// A state larger than one transaction and one reading of the file take, at a commit far past genesis: the recorded

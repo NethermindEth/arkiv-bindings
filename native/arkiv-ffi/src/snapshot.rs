@@ -14,15 +14,17 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use alloy_primitives::B256;
 use arkiv_golemdb::GolemDbConfig;
 use arkiv_golemdb_state::accounts::{CELL_BALANCE, CELL_NONCE};
+use arkiv_reth_chainspec::ArkivChainSpecParser;
 use golemdb_branch::{CommitId, ROOTS, Roots, read_head_state, write_head};
 use golemdb_cells::{CELL_TRIE_PATH_BYTES, CellChange, CellKey, CellNameRef, CellReader, CellType, CellValue, Cells, Width, system, tables as cell_tables};
 use golemdb_immutable_data::{
     ImmutableDataColumn, ImmutableDataCompression, ImmutableDataConfig, ImmutableDataKey, ImmutableDataRow, ImmutableDataSegment, ImmutableDataStorage,
 };
 use golemdb_index::{INDEX_TRIE_PATH_BYTES, Index, IndexTerm, PostingChange, tables as index_tables};
-use golemdb_merkle::{Hash, HashProvider, Keccak256Hasher, RootRef};
+use golemdb_merkle::{Hash, HashAlgorithm, HashProvider, Keccak256Hasher, RootRef};
 use golemdb_storage::{ReadCursor, ReadTransaction, Store, Table, WriteTransaction};
 use golemdb_storage_mdbx::{MdbxStore, MdbxWriteTransaction};
+use reth_cli::chainspec::ChainSpecParser;
 
 use crate::{Node, Status};
 
@@ -136,12 +138,18 @@ pub fn export(dir: &Path, path: &Path, control: Control) -> Result<Vec<u8>, Fail
 /// The file may change meanwhile. Once the root is right, all that follows from the cells is read from the store.
 pub fn import(genesis: &str, path: &Path, dir: &Path, block: B256, state_root: B256, control: Control) -> Result<Vec<u8>, Failure> {
     let file = File::open(path).map_err(|e| internal(format!("{}: {e}", path.display())))?;
-    if dir.read_dir().is_ok_and(|mut entries| entries.next().is_some()) {
-        return Err(internal(format!("{} is not empty", dir.display())));
+    match dir.read_dir().map(|mut entries| entries.next()) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(internal(format!("{} is not empty", dir.display()))),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(internal(format!("{}: {e}", dir.display()))),
     }
-    let node = Node::open(genesis, Some(dir)).map_err(crate::internal)?;
-    let config = crate::golemdb_config(&node.spec).map_err(crate::internal)?;
-    drop(node);
+    let spec = ArkivChainSpecParser::parse(genesis).map_err(crate::internal)?;
+    let config = crate::golemdb_config(&spec).map_err(crate::internal)?;
+    if config.genesis.hash_function != HashAlgorithm::Keccak256 {
+        return Err(internal("a state is imported only into a chain whose hash function is Keccak-256"));
+    }
+    drop(Node::open(genesis, Some(dir)).map_err(crate::internal)?);
     let store = MdbxStore::open(dir).map_err(internal)?;
     clear(&store)?;
 

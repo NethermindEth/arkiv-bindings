@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Text;
+using System.Threading;
 
 namespace Nethermind.Arkiv.Native;
 
@@ -61,6 +62,7 @@ public static unsafe partial class ArkivNative
     private const string Library = "arkiv_ffi";
     private const int AddressLength = 20;
     private const int HashLength = 32;
+    private const int ControlLength = 2;
 
     /// <summary>The version of the library's interface these bindings are written for.</summary>
     internal const uint AbiVersion = 4;
@@ -196,20 +198,22 @@ public static unsafe partial class ArkivNative
     /// copy of the store's <c>mdbx.dat</c> that nothing has open.
     /// </summary>
     /// <remarks>
-    /// <paramref name="control"/> is null or two values, both accessed atomically during the call: set the first to
-    /// stop the work (<see cref="ArkivStatus.Cancelled"/>), and read the rows done so far from the second. A failure may
-    /// leave an unfinished file.
+    /// <paramref name="control"/> is null or two values for another thread, which uses <see cref="Volatile"/> on them
+    /// during the call: it sets the first to 1 to stop the work (<see cref="ArkivStatus.Cancelled"/>), and reads the rows
+    /// done so far from the second. A failure may leave an unfinished file.
     /// </remarks>
     /// <returns><c>commit (u64) | state root (32) | rows (u64) | bytes (u64)</c></returns>
-    public static byte[] ExportState(string directory, string file, long* control)
+    public static byte[] ExportState(string directory, string file, long[]? control)
     {
+        if (control is not null) ArgumentOutOfRangeException.ThrowIfNotEqual(control.Length, ControlLength);
         EnsureLoaded();
         byte[] dir = Encoding.UTF8.GetBytes(directory);
         byte[] target = Encoding.UTF8.GetBytes(file);
         fixed (byte* d = dir)
         fixed (byte* f = target)
+        fixed (long* c = control)
         {
-            int status = arkiv_export_state(d, (nuint)dir.Length, f, (nuint)target.Length, control, out byte* ptr, out nuint len);
+            int status = arkiv_export_state(d, (nuint)dir.Length, f, (nuint)target.Length, c, out byte* ptr, out nuint len);
             return Take(status, ptr, len);
         }
     }
@@ -226,10 +230,11 @@ public static unsafe partial class ArkivNative
     /// can take seconds, and a row counts each time it is read and each time it is written.
     /// </remarks>
     /// <returns><c>commit (u64)</c>, then of each account: <c>address (20) | balance (32, big-endian) | nonce (u64)</c></returns>
-    public static byte[] ImportState(string genesisJson, string file, string directory, ReadOnlySpan<byte> blockHash, ReadOnlySpan<byte> stateRoot, long* control)
+    public static byte[] ImportState(string genesisJson, string file, string directory, ReadOnlySpan<byte> blockHash, ReadOnlySpan<byte> stateRoot, long[]? control)
     {
         ArgumentOutOfRangeException.ThrowIfNotEqual(blockHash.Length, HashLength);
         ArgumentOutOfRangeException.ThrowIfNotEqual(stateRoot.Length, HashLength);
+        if (control is not null) ArgumentOutOfRangeException.ThrowIfNotEqual(control.Length, ControlLength);
         EnsureLoaded();
         byte[] genesis = Encoding.UTF8.GetBytes(genesisJson);
         byte[] source = Encoding.UTF8.GetBytes(file);
@@ -239,8 +244,9 @@ public static unsafe partial class ArkivNative
         fixed (byte* d = dir)
         fixed (byte* h = blockHash)
         fixed (byte* r = stateRoot)
+        fixed (long* c = control)
         {
-            int status = arkiv_import_state(g, (nuint)genesis.Length, f, (nuint)source.Length, d, (nuint)dir.Length, h, r, control, out byte* ptr, out nuint len);
+            int status = arkiv_import_state(g, (nuint)genesis.Length, f, (nuint)source.Length, d, (nuint)dir.Length, h, r, c, out byte* ptr, out nuint len);
             return Take(status, ptr, len);
         }
     }

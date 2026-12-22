@@ -13,7 +13,7 @@ namespace Nethermind.Arkiv.Native.Test;
 
 /// <summary>The bindings over Rabdi's genesis and its recorded blocks 1-700.</summary>
 [TestFixture, Parallelizable(ParallelScope.All), FixtureLifeCycle(LifeCycle.InstancePerTestCase)]
-public unsafe class ArkivNativeTests
+public class ArkivNativeTests
 {
     private const string GenesisHash = "a65a2b9e25129f0e8ccdf494dfd66ec744bdf400c806b832b1da86b0b939cbce";
     private const string GenesisRoot = "18f6f20576ca53378a20d9bf891eae550cdfdbc1473b05fe104e48f61720a9ec";
@@ -128,7 +128,7 @@ public unsafe class ArkivNativeTests
             byte[] head = ArkivNative.Head(_handle), hash = head[8..40], root = head[40..72];
             ArkivNative.Close(_handle);
 
-            long* control = stackalloc long[2] { 0, 0 };
+            long[] control = [0, 0];
             byte[] exported = ArkivNative.ExportState(store, file, control);
             using (Assert.EnterMultipleScope())
             {
@@ -196,6 +196,8 @@ public unsafe class ArkivNativeTests
             Assert.That(() => ArkivNative.BuildApply(0, [], new byte[length]), Throws.InstanceOf<ArgumentException>());
             Assert.That(() => ArkivNative.ImportState("", "", "", new byte[length], new byte[32], null), Throws.InstanceOf<ArgumentException>());
             Assert.That(() => ArkivNative.ImportState("", "", "", new byte[32], new byte[length], null), Throws.InstanceOf<ArgumentException>());
+            Assert.That(() => ArkivNative.ImportState("", "", "", new byte[32], new byte[32], new long[length]), Throws.InstanceOf<ArgumentException>());
+            Assert.That(() => ArkivNative.ExportState("", "", new long[length]), Throws.InstanceOf<ArgumentException>());
         }
     }
 

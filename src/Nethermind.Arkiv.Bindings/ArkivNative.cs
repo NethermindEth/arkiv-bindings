@@ -67,6 +67,12 @@ public static unsafe partial class ArkivNative
 
     static ArkivNative() => AssemblyLoadContext.Default.ResolvingUnmanagedDll += OnResolvingUnmanagedDll;
 
+    /// <summary>Loads the library and checks its version, as <see cref="Open"/> does first.</summary>
+    /// <exception cref="DllNotFoundException">There is no library for this platform, or it does not load.</exception>
+    /// <exception cref="BadImageFormatException">The library is of another version or architecture.</exception>
+    /// <exception cref="EntryPointNotFoundException">Another library has its name.</exception>
+    public static void EnsureLoaded() => RequireVersion(arkiv_abi_version());
+
     /// <summary>
     /// Opens the chain of a genesis file over the store in <paramref name="directory"/>, which is created when missing;
     /// null opens a store in memory.
@@ -74,7 +80,7 @@ public static unsafe partial class ArkivNative
     /// <returns><c>handle (u64) | genesis state root (32) | genesis block hash (32)</c></returns>
     public static byte[] Open(string genesisJson, string? directory)
     {
-        RequireVersion(arkiv_abi_version());
+        EnsureLoaded();
         byte[] genesis = Encoding.UTF8.GetBytes(genesisJson);
         byte[] dir = Encoding.UTF8.GetBytes(directory ?? string.Empty);
         fixed (byte* g = genesis)
@@ -197,7 +203,7 @@ public static unsafe partial class ArkivNative
     /// <returns><c>commit (u64) | state root (32) | rows (u64) | bytes (u64)</c></returns>
     public static byte[] ExportState(string directory, string file, long* control)
     {
-        RequireVersion(arkiv_abi_version());
+        EnsureLoaded();
         byte[] dir = Encoding.UTF8.GetBytes(directory);
         byte[] target = Encoding.UTF8.GetBytes(file);
         fixed (byte* d = dir)
@@ -224,7 +230,7 @@ public static unsafe partial class ArkivNative
     {
         ArgumentOutOfRangeException.ThrowIfNotEqual(blockHash.Length, HashLength);
         ArgumentOutOfRangeException.ThrowIfNotEqual(stateRoot.Length, HashLength);
-        RequireVersion(arkiv_abi_version());
+        EnsureLoaded();
         byte[] genesis = Encoding.UTF8.GetBytes(genesisJson);
         byte[] source = Encoding.UTF8.GetBytes(file);
         byte[] dir = Encoding.UTF8.GetBytes(directory);
@@ -348,7 +354,7 @@ public static unsafe partial class ArkivNative
         return status == (int)ArkivStatus.Ok ? bytes : throw new ArkivNativeException((ArkivStatus)status, Encoding.UTF8.GetString(bytes));
     }
 
-    /// <summary>Refuses a library of another version; a call that needs no handle checks it first.</summary>
+    /// <summary>Refuses a library of another version.</summary>
     internal static void RequireVersion(uint version)
     {
         if (version != AbiVersion)

@@ -203,6 +203,7 @@ public unsafe class ArkivNativeTests
     public void A_library_of_another_version_is_refused()
     {
         const uint other = ArkivNative.AbiVersion + 1;
+        Assert.That(ArkivNative.EnsureLoaded, Throws.Nothing);
         Assert.That(() => ArkivNative.RequireVersion(other), Throws.InstanceOf<BadImageFormatException>()
             .With.Message.Contains($"ABI version {other}").And.Message.Contains($"needs version {ArkivNative.AbiVersion}"));
     }

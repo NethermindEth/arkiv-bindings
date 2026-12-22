@@ -7,6 +7,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Text.Json;
 using NUnit.Framework;
@@ -226,11 +227,26 @@ public class ArkivNativeTests
     }
 
     [Test]
-    public void An_assembly_in_a_load_context_of_its_own_finds_the_library()
+    public void An_assembly_in_a_load_context_of_its_own_finds_the_library_and_unloads()
     {
-        Assembly isolated = new AssemblyLoadContext("isolated").LoadFromAssemblyPath(typeof(ArkivNative).Assembly.Location);
-        MethodInfo ensureLoaded = isolated.GetType(typeof(ArkivNative).FullName!)!.GetMethod(nameof(ArkivNative.EnsureLoaded))!;
-        Assert.That(() => ensureLoaded.Invoke(null, null), Throws.Nothing);
+        WeakReference context = LoadInContextOfItsOwn();
+        for (int i = 0; context.IsAlive && i < 10; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.That(context.IsAlive, Is.False);
+    }
+
+    /// <summary>Loads the library through a second copy of the assembly; no reference to that stays on the caller's stack.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference LoadInContextOfItsOwn()
+    {
+        AssemblyLoadContext context = new("isolated", isCollectible: true);
+        Assembly isolated = context.LoadFromAssemblyPath(typeof(ArkivNative).Assembly.Location);
+        isolated.GetType(typeof(ArkivNative).FullName!)!.GetMethod(nameof(ArkivNative.EnsureLoaded))!.Invoke(null, null);
+        context.Unload();
+        return new WeakReference(context);
     }
 
     private static ArkivStatus StatusOf(Action call) => Assert.Throws<ArkivNativeException>(call)!.Status;

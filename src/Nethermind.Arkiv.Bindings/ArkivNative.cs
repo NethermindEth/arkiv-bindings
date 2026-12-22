@@ -6,7 +6,6 @@ using System.Buffers.Binary;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Runtime.Loader;
 using System.Text;
 using System.Threading;
 
@@ -68,14 +67,7 @@ public static unsafe partial class ArkivNative
     /// <summary>The version of the library's interface these bindings are written for.</summary>
     internal const uint AbiVersion = 4;
 
-    static ArkivNative()
-    {
-        AssemblyLoadContext context = AssemblyLoadContext.GetLoadContext(typeof(ArkivNative).Assembly)!;
-        context.ResolvingUnmanagedDll += OnResolvingUnmanagedDll;
-        // The handler keeps a collectible context alive. The others only unload as the process exits, when a first Close
-        // may still need the handler.
-        if (context.IsCollectible) context.Unloading += static context => context.ResolvingUnmanagedDll -= OnResolvingUnmanagedDll;
-    }
+    static ArkivNative() => NativeLibrary.SetDllImportResolver(typeof(ArkivNative).Assembly, Resolve);
 
     /// <summary>Loads the library and checks its version, as <see cref="Open"/> does first.</summary>
     /// <exception cref="DllNotFoundException">There is no library for this platform, or it does not load.</exception>
@@ -384,10 +376,10 @@ public static unsafe partial class ArkivNative
         }
     }
 
-    /// <summary>Loads the package's own library when the runtime loads none from beside the application.</summary>
-    private static nint OnResolvingUnmanagedDll(Assembly assembly, string name)
+    /// <summary>Loads the library the runtime finds, as it does one beside the application, or else the package's own.</summary>
+    private static nint Resolve(string name, Assembly assembly, DllImportSearchPath? searchPath)
     {
-        if (assembly != typeof(ArkivNative).Assembly || name != Library) return 0;
+        if (NativeLibrary.TryLoad(name, assembly, searchPath, out nint library)) return library;
 
         (string? platform, string extension) = OperatingSystem.IsLinux() ? ("linux", "so") : OperatingSystem.IsMacOS() ? ("osx", "dylib") : (null, "");
         Architecture architecture = RuntimeInformation.ProcessArchitecture;

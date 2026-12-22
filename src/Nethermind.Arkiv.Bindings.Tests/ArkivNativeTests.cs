@@ -7,7 +7,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Text.Json;
@@ -233,9 +232,9 @@ public class ArkivNativeTests
     }
 
     [Test]
-    public void An_assembly_in_a_load_context_of_its_own_finds_the_library_and_unloads()
+    public void An_assembly_in_a_load_context_of_its_own_can_close_its_store_as_it_unloads()
     {
-        WeakReference context = LoadInContextOfItsOwn();
+        WeakReference context = OpenInContextOfItsOwn();
         for (int i = 0; context.IsAlive && i < 10; i++)
         {
             GC.Collect();
@@ -244,14 +243,19 @@ public class ArkivNativeTests
         Assert.That(context.IsAlive, Is.False);
     }
 
-    /// <summary>Loads the library through a second copy of the assembly; no reference to that stays on the caller's stack.</summary>
+    /// <summary>
+    /// Opens a store through a second copy of the assembly, then adds a handler to its context's unloading, which is the first to
+    /// call Close. No reference to the copy stays on the caller's stack.
+    /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static WeakReference LoadInContextOfItsOwn()
+    private static WeakReference OpenInContextOfItsOwn()
     {
         AssemblyLoadContext context = new("isolated", isCollectible: true);
-        Assembly isolated = context.LoadFromAssemblyPath(typeof(ArkivNative).Assembly.Location);
-        isolated.GetType(typeof(ArkivNative).FullName!)!.GetMethod(nameof(ArkivNative.EnsureLoaded))!.Invoke(null, null);
+        Type isolated = context.LoadFromAssemblyPath(typeof(ArkivNative).Assembly.Location).GetType(typeof(ArkivNative).FullName!)!;
+        ulong handle = BitConverter.ToUInt64((byte[])isolated.GetMethod(nameof(ArkivNative.Open))!.Invoke(null, [Genesis, null])!);
+        context.Unloading += _ => isolated.GetMethod(nameof(ArkivNative.Close))!.Invoke(null, [handle]);
         context.Unload();
+        Assert.That(StatusOf(() => ArkivNative.Head(handle)), Is.EqualTo(ArkivStatus.BadInput), "both copies use one library, so the handle is closed here too");
         return new WeakReference(context);
     }
 

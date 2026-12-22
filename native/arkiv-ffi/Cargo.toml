@@ -8,7 +8,7 @@ publish = false
 description = "C ABI over Arkiv's own executor and GolemDB store, for Nethermind.Arkiv.Bindings"
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 # Every Arkiv crate is pinned to the v1.0.0 release, the one the image ghcr.io/arkiv-network/arkiv-reth:v1.0.0 is built
 # from, so the state transition and the state root are that release's.

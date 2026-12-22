@@ -3,6 +3,7 @@
 
 using System;
 using System.Buffers.Binary;
+using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
@@ -383,7 +384,7 @@ public static unsafe partial class ArkivNative
         }
     }
 
-    /// <summary>Loads the package's own library when the runtime finds none beside the application.</summary>
+    /// <summary>Loads the package's own library when the runtime loads none from beside the application.</summary>
     private static nint OnResolvingUnmanagedDll(Assembly assembly, string name)
     {
         if (assembly != typeof(ArkivNative).Assembly || name != Library) return 0;
@@ -394,6 +395,9 @@ public static unsafe partial class ArkivNative
         {
             throw new DllNotFoundException($"Nethermind.Arkiv.Bindings has no native library for {RuntimeInformation.RuntimeIdentifier}, only for linux-x64, linux-arm64, osx-x64 and osx-arm64.");
         }
-        return NativeLibrary.Load($"runtimes/{platform}-{architecture.ToString().ToLowerInvariant()}/native/lib{name}.{extension}", assembly, DllImportSearchPath.AssemblyDirectory);
+        string directory = Path.GetDirectoryName(assembly.Location) ?? AppContext.BaseDirectory;
+        string path = Path.Combine(directory, "runtimes", $"{platform}-{architecture.ToString().ToLowerInvariant()}", "native", $"lib{name}.{extension}");
+        // Without a file here, the runtime says why it could not load the library itself.
+        return File.Exists(path) ? NativeLibrary.Load(path) : 0;
     }
 }

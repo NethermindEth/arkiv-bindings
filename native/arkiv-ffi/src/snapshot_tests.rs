@@ -303,6 +303,8 @@ static LARGE: LazyLock<Large> = LazyLock::new(|| {
         put(id(at), CellNameRef::raw(b"few"), attribute(CellValue::from_u64(at % 100)));
         put(id(at), CellNameRef::raw(b"one"), attribute(CellValue::from_u64(at)));
     }
+    // Zeros as before an address, and no address after them.
+    put(system::RECORD_KEYS.id, CellNameRef::raw(&[0; 13]), CellValue::from_u64(id(1)));
     put(system::ALLOC.id, reserved::NEXT_RECORD_ID, CellValue::from_u64(id(20_000)));
 
     let commit = commits.end;

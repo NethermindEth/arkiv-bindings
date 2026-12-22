@@ -380,7 +380,7 @@ impl Import<'_> {
         for cell in cells.scan_record(system::RECORD_KEYS.id).map_err(internal)? {
             self.control.done(1)?;
             let (key, record) = cell.map_err(internal)?;
-            let Some(address) = key.name().as_bytes().strip_prefix(&[0; 12]) else { continue };
+            let Some(address) = key.name().as_bytes().strip_prefix(&[0; 12]).filter(|rest| rest.len() == 20) else { continue };
             let record = record.as_u64().ok_or_else(malformed)?;
             let read = |name: &str| cells.get(&CellKey::new(record, CellNameRef::raw(name.as_bytes()))).map_err(internal);
             // As `read_account`: an account is a record with a balance or a nonce, and the one it lacks is zero.

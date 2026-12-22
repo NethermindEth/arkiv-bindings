@@ -148,9 +148,11 @@ fn a_block_that_does_not_decode_is_invalid() {
     // A fee cap of 2^128 does not fit the executor's field; 2^128 - 1 does, and gets as far as execution.
     let wide = with_raw_transactions(&block, &[&raw_eip1559(chain_id, U256::from(1) << 128)]);
     let fits = with_raw_transactions(&block, &[&raw_eip1559(chain_id, U256::from(u128::MAX))]);
+    let longer = [&rlp[..], &[0]].concat();
     for (what, bytes, senders) in [
         ("a fee cap above 2^128 - 1", &wide[..], &one_more[..]),
         ("truncated", &rlp[..rlp.len() - 1], &senders[..]),
+        ("a byte after it", &longer[..], &senders[..]),
         ("not RLP", &[0xff, 0x00][..], &senders[..]),
         ("empty", &[][..], &senders[..]),
     ] {
@@ -222,10 +224,15 @@ fn a_build_skips_a_candidate_that_does_not_decode() {
     let reference = build_finish(reference);
     assert_eq!(reference.0, Status::Ok as i32);
 
+    let header = [alloy_rlp::encode(&target.header), vec![0]].concat();
+    let (status, _) = ffi(|p, l| unsafe { arkiv_build_begin(handle, header.as_ptr(), header.len(), p, l) });
+    assert_eq!(status, Status::BadInput as i32, "a header with a byte after it");
+
     let session = build_begin(handle, &target.header);
     let purge = target.body.transactions[0].encoded_2718();
     let wide = raw_eip1559(chain_id, U256::from(1) << 128);
-    for (what, bytes) in [("empty", &[][..]), ("truncated", &purge[..purge.len() - 1]), ("a fee cap above 2^128 - 1", &wide[..])] {
+    let longer = [&purge[..], &[0]].concat();
+    for (what, bytes) in [("empty", &[][..]), ("truncated", &purge[..purge.len() - 1]), ("a byte after it", &longer[..]), ("a fee cap above 2^128 - 1", &wide[..])] {
         let (status, message) = build_apply_raw(session, bytes, senders[0].as_slice().as_ptr());
         assert_eq!(status, Status::InvalidBlock as i32, "{what}: {message}");
         assert!(message.starts_with("transaction"), "{what}: {message}");

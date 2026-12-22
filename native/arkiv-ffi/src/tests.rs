@@ -109,7 +109,7 @@ pub(super) fn rabdi_blocks() -> Vec<(Block, Vec<Address>)> {
         .lines()
         .map(|line| {
             let bytes = alloy_primitives::hex::decode(line).unwrap();
-            let block = Block::decode(&mut &bytes[..]).unwrap();
+            let block: Block = alloy_rlp::decode_exact(&bytes).unwrap();
             let senders = block.body.transactions.iter().map(|tx| tx.recover_signer().unwrap()).collect();
             (block, senders)
         })

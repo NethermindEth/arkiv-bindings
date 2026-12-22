@@ -28,7 +28,6 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use alloy_consensus::{BlockHeader as _, TxReceipt as _};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
-use alloy_rlp::Decodable;
 use alloy_sol_types::SolCall;
 use arkiv_golemdb_state::accounts::{CELL_BALANCE, CELL_NONCE, record_key};
 use arkiv_interfaces::gas::OpCost;
@@ -762,7 +761,7 @@ pub unsafe extern "C" fn arkiv_execute_block(
         };
         // A block Arkiv's executor cannot even decode (a field wider than its types, such as a fee cap above
         // 2^128 - 1) is one arkiv-reth refuses as invalid, so it is invalid here too, not the host's mistake.
-        let block = Block::decode(&mut &block_rlp[..]).map_err(|e| (Status::InvalidBlock, format!("block rlp: {e}")))?;
+        let block: Block = alloy_rlp::decode_exact(block_rlp).map_err(|e| (Status::InvalidBlock, format!("block rlp: {e}")))?;
         node.execute_block(block, senders, apply).map(|result| result.encode())
     })
 }
@@ -865,7 +864,7 @@ pub unsafe extern "C" fn arkiv_build_begin(handle: u64, header_rlp: *const u8, h
     let header_rlp = unsafe { slice(header_rlp, header_len) };
     guarded(out_ptr, out_len, || {
         let node = lookup(&NODES, handle)?;
-        let header = alloy_consensus::Header::decode(&mut &header_rlp[..]).map_err(|e| (Status::BadInput, format!("header rlp: {e}")))?;
+        let header: alloy_consensus::Header = alloy_rlp::decode_exact(header_rlp).map_err(|e| (Status::BadInput, format!("header rlp: {e}")))?;
         let session = register(&SESSIONS, node.build_begin(header)?);
         Ok(session.to_le_bytes().to_vec())
     })
@@ -886,7 +885,7 @@ pub unsafe extern "C" fn arkiv_build_apply(session: u64, tx: *const u8, tx_len: 
         let session = lookup(&SESSIONS, session)?;
         let sender = sender.ok_or_else(|| (Status::BadInput, "no sender".to_owned()))?;
         use alloy_eips::eip2718::Decodable2718;
-        let tx = TransactionSigned::decode_2718(&mut &tx[..]).map_err(|e| (Status::InvalidBlock, format!("transaction: {e}")))?;
+        let tx = TransactionSigned::decode_2718_exact(tx).map_err(|e| (Status::InvalidBlock, format!("transaction: {e}")))?;
         let receipt = session.apply(tx, sender)?;
         let mut out = Vec::new();
         receipt.encode_into(&mut out);

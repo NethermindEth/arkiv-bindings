@@ -1,0 +1,3 @@
+# The toolchain the library builds with, locally and in CI: rustup installs it on the first cargo call.
+[toolchain]
+channel = "1.97"

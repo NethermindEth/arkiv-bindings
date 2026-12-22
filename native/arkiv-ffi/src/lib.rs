@@ -40,6 +40,7 @@ use reth_cli::chainspec::ChainSpecParser;
 use reth_ethereum::chainspec::EthChainSpec;
 use reth_ethereum::evm::EthEvmConfig;
 use reth_ethereum::evm::revm::State;
+use reth_ethereum::evm::revm::context::result::EVMError;
 use reth_ethereum::evm::revm::db::states::bundle_state::BundleRetention;
 use reth_ethereum::evm::revm::db::{CacheDB, EmptyDB};
 use reth_ethereum::evm::revm::state::{AccountInfo, Bytecode};
@@ -422,12 +423,8 @@ impl Node {
             .nonce(request.nonce)
             .build()
             .map_err(|e| (Status::BadInput, format!("{e:?}")))?;
-        let outcome = evm.transact_raw(tx);
-        match outcome {
-            Ok(result) => Ok(wire::CallResult::from_execution(result.result)),
-            // The executor refused the call itself (as arkiv-reth's eth_call answers with an error): bad input.
-            Err(e) => Err((Status::BadInput, format!("{e}"))),
-        }
+        let outcome = evm.transact_raw(tx).map_err(call_error)?;
+        Ok(wire::CallResult::from_execution(outcome.result))
     }
 }
 
@@ -466,6 +463,16 @@ fn block_execution_error(error: BlockExecutionError) -> (Status, String) {
     let status = match &error {
         BlockExecutionError::Validation(_) => Status::InvalidBlock,
         BlockExecutionError::Internal(_) => Status::Internal,
+    };
+    (status, error.to_string())
+}
+
+/// A call the executor refuses (arkiv-reth's `eth_call` answers it with an error) is bad input; its other errors are
+/// failures of the store.
+fn call_error(error: EVMError<impl std::error::Error>) -> (Status, String) {
+    let status = match &error {
+        EVMError::Transaction(_) => Status::BadInput,
+        _ => Status::Internal,
     };
     (status, error.to_string())
 }

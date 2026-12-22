@@ -87,6 +87,9 @@ fn execution_errors_keep_validation_and_internal_statuses() {
     let (status, message) = super::block_execution_error(BlockExecutionError::msg("internal"));
     assert_eq!(status, Status::Internal);
     assert_eq!(message, "internal");
+
+    // The executor refuses a call as `Transaction`, and reports a failure of its store as `Custom`.
+    assert_eq!(super::call_error(EVMError::<std::convert::Infallible>::Custom("store".into())), (Status::Internal, "store".into()));
 }
 
 #[test]
@@ -455,6 +458,9 @@ fn a_call_accepts_only_the_live_held_block() {
     for commit in [parent.0, parent.0 + 1] {
         assert_eq!(node.call(commit, &request).unwrap_err().0, Status::NotOnHead, "an adopted result is no longer a held proof");
     }
+
+    let create = wire::CallRequest { to: None, held_block_hash: None, ..request };
+    assert_eq!(node.call(parent.0 + 1, &create).unwrap_err().0, Status::BadInput, "the executor refuses to create a contract");
 }
 
 /// A call at a live held block runs under the block fields it carries: a simulated number (a block override) reads

@@ -389,6 +389,25 @@ fn a_block_whose_adoption_failed_is_not_held() {
     assert_eq!(node.adopt(sibling_hash).unwrap_err().0, Status::NotOnHead, "dropped by the adoption");
 }
 
+/// The executor takes the head it finds. When that moves after the block's parent was compared with it, the block is not
+/// judged by a state that is not its parent's.
+#[test]
+fn a_head_that_moves_before_the_executor_starts_is_seen() {
+    let node = Arc::new(Node::open(RABDI_GENESIS, None).unwrap());
+    for ((block, senders), build) in rabdi_blocks().into_iter().zip([false, true]) {
+        let hash = block.header.hash_slow();
+        node.execute_block(block.clone(), senders.clone(), Apply::Hold).unwrap();
+        let other = node.clone();
+        sealed::after_commit_hash(move || other.adopt(hash).unwrap());
+        let result = match build {
+            true => node.build_begin(block.header).map(drop),
+            false => node.execute_block(block, senders, Apply::DryRun).map(drop),
+        };
+        assert_eq!(node.head().unwrap().1, hash, "the head moved");
+        assert_eq!(result.unwrap_err().0, Status::NotOnHead, "build: {build}");
+    }
+}
+
 /// The control for the failed seals: a block without transactions seals nothing by design (Arkiv charges nothing) and
 /// keeps the header's root, seals failing or not.
 #[test]

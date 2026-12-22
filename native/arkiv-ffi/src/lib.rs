@@ -201,7 +201,7 @@ impl Node {
     /// that is not held is discarded with the registry.
     pub fn execute_block(&self, block: Block, senders: Vec<Address>, apply: Apply) -> Result<wire::BlockResult, (Status, String)> {
         let header = &block.header;
-        let (_, head_tag, _) = self.head().map_err(internal)?;
+        let (commit, head_tag, _) = self.head().map_err(internal)?;
         if head_tag != header.parent_hash {
             return Err((
                 Status::NotOnHead,
@@ -226,6 +226,8 @@ impl Node {
                 Ok(executor) => executor,
                 Err(error) => match error {},
             };
+            // The executor runs on the head it found as it was created, which must be the parent's state.
+            self.ensure_head(CommitId(commit))?;
             let run = (|| {
                 executor.apply_pre_execution_changes()?;
                 for tx in &recovered {
@@ -348,7 +350,7 @@ impl Node {
     fn ensure_head(&self, commit: CommitId) -> Result<(), (Status, String)> {
         match self.store.head() {
             head if head == commit => Ok(()),
-            head => Err((Status::NotOnHead, format!("the read is of commit {}, the store's head is {}", commit.0, head.0))),
+            head => Err((Status::NotOnHead, format!("commit {} is not the store's head, which is {}", commit.0, head.0))),
         }
     }
 

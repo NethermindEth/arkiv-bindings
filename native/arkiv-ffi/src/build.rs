@@ -83,7 +83,7 @@ impl Node {
     /// ignored; its number, time, beneficiary, base fee, gas limit, randomness and beacon root set the block's
     /// environment.
     pub fn build_begin(&self, header: alloy_consensus::Header) -> Result<BuildSession, (Status, String)> {
-        let (_, head_tag, head_root) = self.head().map_err(crate::internal)?;
+        let (commit, head_tag, head_root) = self.head().map_err(crate::internal)?;
         if head_tag != header.parent_hash {
             return Err((Status::NotOnHead, format!("block {} builds on {}, the store's head is {head_tag}", header.number, header.parent_hash)));
         }
@@ -160,8 +160,10 @@ impl Node {
                 // Dropped without finishing: the executor, its branch and the session's registry go with it.
             })
             .map_err(|e| (Status::Internal, format!("spawn the build thread: {e}")))?;
+        let session = BuildSession { commands, worker: Some(worker) };
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(BuildSession { commands, worker: Some(worker) }),
+            // The executor runs on the head it found as it was created, which must be the parent's state.
+            Ok(Ok(())) => self.ensure_head(crate::CommitId(commit)).map(|()| session),
             Ok(Err(e)) => Err(e),
             Err(_) => Err((Status::Internal, "the build thread ended before starting".into())),
         }

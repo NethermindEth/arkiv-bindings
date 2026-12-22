@@ -28,6 +28,7 @@ pub fn last_sealed() -> Option<(BranchId, [u8; 32])> {
 thread_local! {
     static FAIL_SEALS: ThreadCell<bool> = const { ThreadCell::new(false) };
     static FAIL_COMMITS: ThreadCell<bool> = const { ThreadCell::new(false) };
+    static AFTER_COMMIT_HASH: ThreadCell<Option<Box<dyn FnOnce()>>> = const { ThreadCell::new(None) };
 }
 
 /// Tests only: make every seal on this thread fail, as a store fault does.
@@ -40,6 +41,12 @@ pub fn fail_seals(fail: bool) {
 #[cfg(test)]
 pub fn fail_commits(fail: bool) {
     FAIL_COMMITS.set(fail);
+}
+
+/// Tests only: call `then` once this thread has next read a commit's root, as another thread can act just then.
+#[cfg(test)]
+pub fn after_commit_hash(then: impl FnOnce() + 'static) {
+    AFTER_COMMIT_HASH.set(Some(Box::new(then)));
 }
 
 /// A store that records each seal on the sealing thread and is otherwise the store it wraps.
@@ -175,7 +182,12 @@ impl StoreExt for SealWatch {
     }
 
     fn commit_hash(&self, commit: CommitId) -> Result<[u8; 32], StoreError> {
-        self.0.commit_hash(commit)
+        let hash = self.0.commit_hash(commit);
+        #[cfg(test)]
+        if let Some(then) = AFTER_COMMIT_HASH.take() {
+            then();
+        }
+        hash
     }
 
     fn retention(&self) -> (CommitId, CommitId) {

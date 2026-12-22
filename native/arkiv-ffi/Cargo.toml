@@ -8,6 +8,7 @@ publish = false
 description = "C ABI over Arkiv's own executor and GolemDB store, for Nethermind.Arkiv.Bindings"
 
 [lib]
+# With an rlib beside it, cargo would leave out the LTO that the release profile asks for.
 crate-type = ["cdylib"]
 
 # Every Arkiv crate is pinned to the v1.0.0 release, the one the image ghcr.io/arkiv-network/arkiv-reth:v1.0.0 is built

@@ -65,12 +65,12 @@ trusted-publishing policy for `test-publish.yml` on int.nugettest.org or nuget.o
    merge it.
 3. Run **Test / Publish** on `main` with *Staging*, then on the same commit with *Production*. It tests the committed
    libraries on their platforms and refuses ones built from other source. If `main` moved after *Staging*, start again
-   there, with a new version if the feed has the old one. If a push ends without an answer, run the failed job again
-   unless the version is on the feed.
+   there, with a new version if the feed has the old one. If a push ends without an answer, rerun the failed job unless
+   the version from this commit is on the feed.
 
 ## License
 
-This project's license is [MIT](https://github.com/nethermindeth/arkiv-bindings/blob/main/LICENSE).
+The license is [MIT](https://github.com/nethermindeth/arkiv-bindings/blob/main/LICENSE).
 
 The libraries in the package link Arkiv, its reth fork and their dependencies, whose licenses are in
 [THIRD-PARTY-NOTICES](https://github.com/nethermindeth/arkiv-bindings/blob/main/THIRD-PARTY-NOTICES).

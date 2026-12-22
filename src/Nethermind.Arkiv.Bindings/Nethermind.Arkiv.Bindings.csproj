@@ -7,6 +7,7 @@
   <PropertyGroup>
     <Description>C# bindings for Arkiv's executor and GolemDB state store, as arkiv-reth runs them</Description>
     <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IncludeSymbols>true</IncludeSymbols>
     <PackageId>Nethermind.Arkiv.Bindings</PackageId>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

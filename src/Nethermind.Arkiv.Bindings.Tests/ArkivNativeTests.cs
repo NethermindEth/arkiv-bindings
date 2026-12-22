@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 using System;
-using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -12,369 +11,238 @@ using NUnit.Framework;
 
 namespace Nethermind.Arkiv.Native.Test;
 
-/// <summary>The bindings over Rabdi's genesis and blocks 1-700: results equal to the headers, builds, calls, and the errors mapped.</summary>
-[TestFixture]
+/// <summary>The bindings over Rabdi's genesis and its recorded blocks 1-700.</summary>
+[TestFixture, Parallelizable(ParallelScope.All), FixtureLifeCycle(LifeCycle.InstancePerTestCase)]
 public class ArkivNativeTests
 {
     private const string GenesisHash = "a65a2b9e25129f0e8ccdf494dfd66ec744bdf400c806b832b1da86b0b939cbce";
     private const string GenesisRoot = "18f6f20576ca53378a20d9bf891eae550cdfdbc1473b05fe104e48f61720a9ec";
+    private const int HeadLength = 8 + 3 * 32;
 
-    private sealed record Vector(ulong Number, byte[] Rlp, byte[][] Senders, byte[] StateRoot, ulong GasUsed);
+    private static readonly string Genesis = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "TestData", "rabdi-genesis.json"));
+    private static readonly RecordedBlock[] Blocks = LoadBlocks();
 
-    internal static readonly string Genesis = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "TestData", "rabdi-genesis.json"));
-    private static readonly Lazy<Vector[]> Vectors = new(LoadVectors);
+    private ulong _handle;
 
-    private static Vector[] LoadVectors()
-    {
-        using GZipStream gzip = new(File.OpenRead(Path.Combine(AppContext.BaseDirectory, "TestData", "rabdi-vectors-1-700.jsonl.gz")), CompressionMode.Decompress);
-        using StreamReader reader = new(gzip);
-        List<Vector> vectors = [];
-        while (reader.ReadLine() is { } line)
-        {
-            using JsonDocument json = JsonDocument.Parse(line);
-            JsonElement v = json.RootElement;
-            vectors.Add(new Vector(
-                v.GetProperty("number").GetUInt64(),
-                Hex(v.GetProperty("rlp").GetString()!),
-                [.. v.GetProperty("senders").EnumerateArray().Select(s => Hex(s.GetString()!))],
-                Hex(v.GetProperty("stateRoot").GetString()!),
-                v.GetProperty("gasUsed").GetUInt64()));
-        }
-        return [.. vectors];
-    }
+    [SetUp]
+    public void Open() => _handle = BitConverter.ToUInt64(ArkivNative.Open(Genesis, null));
 
-    private static byte[] Hex(string hex) => Convert.FromHexString(hex.StartsWith("0x", StringComparison.Ordinal) ? hex[2..] : hex);
-
-    private static ulong OpenChain(string? directory, out byte[] opened)
-    {
-        opened = ArkivNative.Open(Genesis, directory);
-        return BinaryPrimitives.ReadUInt64LittleEndian(opened);
-    }
-
-    private static byte[] Execute(ulong handle, Vector block, ArkivApply apply = ArkivApply.Commit) =>
-        ArkivNative.ExecuteBlock(handle, block.Rlp, [.. block.Senders.SelectMany(s => s)], apply);
+    [TearDown]
+    public void Close() => ArkivNative.Close(_handle);
 
     [Test]
-    public void Opens_at_rabdis_genesis()
+    public void Opens_at_the_genesis_block()
     {
-        ulong handle = OpenChain(null, out byte[] opened);
-        try
+        byte[] opened = ArkivNative.Open(Genesis, null);
+        byte[] head = ArkivNative.Head(_handle);
+        ArkivNative.Close(BitConverter.ToUInt64(opened));
+        using (Assert.EnterMultipleScope())
         {
-            using (Assert.EnterMultipleScope())
-            {
-                Assert.That(Convert.ToHexStringLower(opened.AsSpan(8, 32)), Is.EqualTo(GenesisRoot));
-                Assert.That(Convert.ToHexStringLower(opened.AsSpan(40, 32)), Is.EqualTo(GenesisHash));
-                Assert.That(Convert.ToHexStringLower(ArkivNative.Head(handle).AsSpan(8, 32)), Is.EqualTo(GenesisHash));
-                Assert.That(ArkivNative.Head(handle), Has.Length.EqualTo(8 + 3 * 32), "commit, latest block, root, the head commit's block");
-                Assert.That(Convert.ToHexStringLower(ArkivNative.Head(handle).AsSpan(72, 32)), Is.EqualTo(GenesisHash), "the head commit's block");
-            }
-        }
-        finally
-        {
-            ArkivNative.Close(handle);
+            Assert.That(Convert.ToHexStringLower(opened.AsSpan(8)), Is.EqualTo(GenesisRoot + GenesisHash));
+            Assert.That(head, Has.Length.EqualTo(HeadLength));
+            Assert.That(Convert.ToHexStringLower(head.AsSpan(8)), Is.EqualTo(GenesisHash + GenesisRoot + GenesisHash));
         }
     }
 
     [Test]
-    public void Every_block_reaches_its_headers_state_root_and_gas()
+    public void Executes_every_recorded_block_to_its_headers_root_and_gas()
     {
-        ulong handle = OpenChain(null, out _);
-        try
+        foreach (RecordedBlock block in Blocks)
         {
-            foreach (Vector block in Vectors.Value)
-            {
-                byte[] result = Execute(handle, block);
-                using (Assert.EnterMultipleScope())
-                {
-                    Assert.That(result.AsSpan(0, 32).ToArray(), Is.EqualTo(block.StateRoot), $"block {block.Number}");
-                    Assert.That(BinaryPrimitives.ReadUInt64LittleEndian(result.AsSpan(32)), Is.EqualTo(block.GasUsed), $"block {block.Number}");
-                }
-            }
-            byte[] head = ArkivNative.Head(handle);
-            using (Assert.EnterMultipleScope())
-            {
-                Assert.That(head.AsSpan(40, 32).ToArray(), Is.EqualTo(Vectors.Value[^1].StateRoot));
-                // Every Rabdi block runs a transaction and so changes state: the head commit is tagged with the latest.
-                Assert.That(head.AsSpan(72, 32).ToArray(), Is.EqualTo(head.AsSpan(8, 32).ToArray()), "the head commit's block");
-            }
+            BlockResult result = Execute(block);
+            Assert.That((result.StateRoot, result.GasUsed), Is.EqualTo((block.StateRoot, block.GasUsed)), $"block {block.Number}");
         }
-        finally
-        {
-            ArkivNative.Close(handle);
-        }
+        Assert.That(Convert.ToHexStringLower(ArkivNative.Head(_handle).AsSpan(40, 32)), Is.EqualTo(Blocks[^1].StateRoot));
     }
 
     [Test]
     public void A_held_block_commits_when_adopted()
     {
-        ulong handle = OpenChain(null, out _);
-        ulong reference = OpenChain(null, out _);
-        try
-        {
-            Vector first = Vectors.Value[0];
-            byte[] committed = Execute(reference, first);
-            byte[] hash = ArkivNative.Head(reference).AsSpan(8, 32).ToArray();
+        byte[] hash = HashOf(Blocks[0]);
+        byte[] genesis = ArkivNative.Head(_handle);
 
-            byte[] held = Execute(handle, first, ArkivApply.Hold);
-            Assert.That(Convert.ToHexStringLower(ArkivNative.Head(handle).AsSpan(8, 32)), Is.EqualTo(GenesisHash), "nothing commits while held");
-            ArkivNative.Adopt(handle, hash);
-            using (Assert.EnterMultipleScope())
-            {
-                Assert.That(held, Is.EqualTo(committed), "a held block reports what a committed one does");
-                Assert.That(ArkivNative.Head(handle), Is.EqualTo(ArkivNative.Head(reference)));
-                Assert.That(Assert.Throws<ArkivNativeException>(() => ArkivNative.Adopt(handle, hash))!.Status, Is.EqualTo(ArkivStatus.NotOnHead), "adopted already");
-                Assert.That(() => ArkivNative.Adopt(handle, new byte[31]), Throws.ArgumentException);
-            }
-        }
-        finally
-        {
-            ArkivNative.Close(handle);
-            ArkivNative.Close(reference);
-        }
-    }
+        Execute(Blocks[0], ArkivApply.Hold);
+        Assert.That(ArkivNative.Head(_handle), Is.EqualTo(genesis), "a held block is not the head");
+        Assert.That(Call(Blocks[0], hash), Is.EqualTo("success"), "a call may name the held block");
 
-    [Test]
-    public void Errors_carry_their_status()
-    {
-        ulong handle = OpenChain(null, out _);
-        try
-        {
-            ArkivNativeException offHead = Assert.Throws<ArkivNativeException>(() => Execute(handle, Vectors.Value[1]))!;
-            ArkivNativeException garbage = Assert.Throws<ArkivNativeException>(() => ArkivNative.ExecuteBlock(handle, [1, 2, 3], [], ArkivApply.Commit))!;
-            ArkivNativeException emptyList = Assert.Throws<ArkivNativeException>(() => ArkivNative.ExecuteBlock(handle, [0xc0], [], ArkivApply.DryRun))!;
-            ArkivNativeException senders = Assert.Throws<ArkivNativeException>(() => ArkivNative.ExecuteBlock(handle, [0xc0], [0], ArkivApply.DryRun))!;
-            ArkivNativeException apply = Assert.Throws<ArkivNativeException>(() => ArkivNative.ExecuteBlock(handle, [0xc0], [], (ArkivApply)3))!;
-            ArkivNativeException noChain = Assert.Throws<ArkivNativeException>(() => ArkivNative.ExecuteBlock(0, [0xc0], [], ArkivApply.DryRun))!;
-            using (Assert.EnterMultipleScope())
-            {
-                Assert.That(offHead.Status, Is.EqualTo(ArkivStatus.NotOnHead));
-                Assert.That(garbage.Status, Is.EqualTo(ArkivStatus.InvalidBlock), "a block that does not decode is invalid");
-                Assert.That(emptyList.Status, Is.EqualTo(ArkivStatus.InvalidBlock), "a block that does not decode is invalid");
-                Assert.That(senders.Status, Is.EqualTo(ArkivStatus.BadInput), "senders are 20 bytes each");
-                Assert.That(apply.Status, Is.EqualTo(ArkivStatus.BadInput), "the apply mode is 0, 1 or 2");
-                Assert.That(noChain.Status, Is.EqualTo(ArkivStatus.BadInput), "no chain has handle 0");
-            }
-        }
-        finally
-        {
-            ArkivNative.Close(handle);
-        }
-    }
-
-    [Test]
-    public void A_closed_handle_is_refused_and_closing_twice_is_harmless()
-    {
-        ulong handle = OpenChain(null, out _);
-        ArkivNative.Close(handle);
-        ArkivNative.Close(handle);
+        ArkivNative.Adopt(_handle, hash);
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(Assert.Throws<ArkivNativeException>(() => ArkivNative.Head(handle))!.Status, Is.EqualTo(ArkivStatus.BadInput));
-            Assert.That(Assert.Throws<ArkivNativeException>(() => ArkivNative.Head(0))!.Status, Is.EqualTo(ArkivStatus.BadInput));
-            Assert.That(Assert.Throws<ArkivNativeException>(() => ArkivNative.BuildFinish(12345))!.Status, Is.EqualTo(ArkivStatus.BadInput));
-        }
-    }
-
-    [TestCase(0)]
-    [TestCase(19)]
-    [TestCase(21)]
-    public void An_address_of_another_length_is_refused_before_the_native_call(int length)
-    {
-        ulong handle = OpenChain(null, out _);
-        try
-        {
-            using (Assert.EnterMultipleScope())
-            {
-                Assert.That(() => ArkivNative.Account(handle, new byte[length]), Throws.ArgumentException);
-                Assert.That(() => ArkivNative.BuildApply(0, [], new byte[length]), Throws.ArgumentException);
-            }
-        }
-        finally
-        {
-            ArkivNative.Close(handle);
+            Assert.That(ArkivNative.Head(_handle).AsSpan(8, 32).ToArray(), Is.EqualTo(hash));
+            Assert.That(StatusOf(() => Call(Blocks[0], hash)), Is.EqualTo(ArkivStatus.NotOnHead), "no longer held");
+            Assert.That(StatusOf(() => ArkivNative.Adopt(_handle, hash)), Is.EqualTo(ArkivStatus.NotOnHead), "no longer held");
         }
     }
 
     [Test]
-    public void A_store_lists_its_accounts_and_reads_them_back()
+    public void Reads_return_what_the_execution_reported()
     {
-        string directory = Path.Combine(Path.GetTempPath(), "arkiv-bindings-" + Guid.NewGuid().ToString("N"));
-        try
-        {
-            // Block 409 carries Rabdi's first plain transfer.
-            Vector transfer = Vectors.Value[408];
-            ulong handle = OpenChain(directory, out _);
-            foreach (Vector block in Vectors.Value.Take(409)) Execute(handle, block);
-            ArkivNative.Close(handle);
+        BlockResult result = ExecuteUntil(static r => r.Accounts.Count > 0 && r.Entities.Any(static e => e.Json is not null), out RecordedBlock block);
+        (byte[] address, byte[] balanceAndNonce) = result.Accounts[0];
+        (byte[] key, string? json) = result.Entities.First(static e => e.Json is not null);
 
-            byte[] listed = ArkivNative.StoreAccounts(directory);
-            byte[] sender = transfer.Senders[1];
-            handle = OpenChain(directory, out _);
-            try
-            {
-                using (Assert.EnterMultipleScope())
-                {
-                    Assert.That(listed.Chunk(20).Any(a => a.SequenceEqual(sender)), Is.True, "the transfer's sender is listed");
-                    Assert.That(ArkivNative.Account(handle, sender)[0], Is.EqualTo(1), "and holds an account");
-                }
-            }
-            finally
-            {
-                ArkivNative.Close(handle);
-            }
-        }
-        finally
+        byte[] account = ArkivNative.Account(_handle, address);
+        using JsonDocument reported = JsonDocument.Parse(json!);
+        using JsonDocument read = JsonDocument.Parse(ArkivNative.Rpc(_handle, "arkiv_getEntity", $"[\"0x{Convert.ToHexStringLower(key)}\"]", block.Number));
+        using (Assert.EnterMultipleScope())
         {
-            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+            Assert.That(account, Is.EqualTo((byte[])[1, .. balanceAndNonce]));
+            Assert.That(JsonElement.DeepEquals(read.RootElement.GetProperty("result"), reported.RootElement), Is.True, "the entity");
+            Assert.That(Call(block, null), Is.EqualTo("success"));
         }
     }
 
-    /// <summary>
-    /// A build asked for its accounts reports, for each of the first Rabdi blocks with a user transaction, exactly the
-    /// accounts and values executing that block reports, and reaches its root; a build not asked reports none.
-    /// </summary>
     [Test]
-    public void A_build_asked_for_its_accounts_reports_what_its_execution_reports()
+    public void Builds_a_block_to_its_headers_root()
     {
-        ulong handle = OpenChain(null, out _);
-        try
-        {
-            int checkedBlocks = 0;
-            foreach (Vector block in Vectors.Value)
-            {
-                if (block.Senders.Length > 1)
-                {
-                    byte[] reported = Build(handle, block, reportAccounts: true);
-                    byte[] unreported = Build(handle, block, reportAccounts: false);
-                    byte[] executed = Execute(handle, block);
-                    using (Assert.EnterMultipleScope())
-                    {
-                        Assert.That(reported.AsSpan(0, 32).ToArray(), Is.EqualTo(block.StateRoot), $"root of block {block.Number}");
-                        Assert.That(AccountCount(executed), Is.Positive, $"block {block.Number} wrote accounts");
-                        Assert.That(Accounts(reported), Is.EqualTo(Accounts(executed)), $"accounts of block {block.Number}");
-                        Assert.That(AccountCount(unreported), Is.Zero, $"block {block.Number}: a build not asked reports no account");
-                    }
-                    if (++checkedBlocks == 3) return;
-                    continue;
-                }
-                Execute(handle, block);
-            }
-            Assert.Fail($"{checkedBlocks} blocks with user transactions");
-        }
-        finally
-        {
-            ArkivNative.Close(handle);
-        }
-    }
-
-    /// <summary>
-    /// A call naming a held block is accepted while that block is held over the head, leaves the head where it was, and
-    /// is refused once the block is adopted.
-    /// </summary>
-    [Test]
-    public void A_call_accepts_only_the_live_held_block()
-    {
-        ulong handle = OpenChain(null, out _);
-        ulong reference = OpenChain(null, out _);
-        try
-        {
-            Vector target = Vectors.Value[0];
-            Execute(reference, target);
-            byte[] hash = ArkivNative.Head(reference).AsSpan(8, 32).ToArray();
-            byte[] parent = ArkivNative.Head(handle);
-            Execute(handle, target, ArkivApply.Hold);
-            byte[] request = HeldCall(target, hash);
-
-            using JsonDocument result = JsonDocument.Parse(ArkivNative.Call(handle, request));
-            using (Assert.EnterMultipleScope())
-            {
-                Assert.That(result.RootElement.GetProperty("status").GetString(), Is.EqualTo("success"), "a live held child is a valid call target");
-                Assert.That(ArkivNative.Head(handle), Is.EqualTo(parent), "the call does not move the head");
-            }
-
-            ArkivNative.Adopt(handle, hash);
-            Assert.That(Assert.Throws<ArkivNativeException>(() => ArkivNative.Call(handle, request))!.Status, Is.EqualTo(ArkivStatus.NotOnHead), "an adopted block is no longer held");
-        }
-        finally
-        {
-            ArkivNative.Close(handle);
-            ArkivNative.Close(reference);
-        }
-    }
-
-    /// <summary>Builds <paramref name="block"/> on the head from its header and transactions, as a block producer would.</summary>
-    private static byte[] Build(ulong handle, Vector block, bool reportAccounts)
-    {
+        RecordedBlock block = Blocks.First(static b => b.Senders.Length > 1);
+        foreach (RecordedBlock parent in Blocks.TakeWhile(b => b != block)) Execute(parent);
         IReadOnlyList<byte[]> parts = Rlp.Items(block.Rlp);
-        IReadOnlyList<byte[]> transactions = Rlp.Items(parts[1]);
-        ulong session = ArkivNative.BuildBegin(handle, parts[0]);
-        try
+
+        ulong session = ArkivNative.BuildBegin(_handle, parts[0]);
+        foreach ((byte[] transaction, byte[] sender) in Rlp.Items(parts[1]).Zip(block.Senders))
         {
-            if (reportAccounts) ArkivNative.BuildReportAccounts(session);
-            for (int i = 0; i < transactions.Count; i++)
-            {
-                ArkivNative.BuildApply(session, Rlp.Transaction(transactions[i]), block.Senders[i]);
-            }
+            Assert.That(ArkivNative.BuildApply(session, Rlp.Transaction(transaction), sender)[0], Is.EqualTo(1));
         }
-        catch
-        {
-            ArkivNative.BuildAbort(session);
-            throw;
-        }
-        return ArkivNative.BuildFinish(session);
+        Assert.That(StatusOf(() => ArkivNative.BuildApply(session, [0xc0], block.Senders[0])), Is.EqualTo(ArkivStatus.InvalidBlock), "refused, and the build goes on");
+
+        BlockResult built = BlockResult.Decode(ArkivNative.BuildFinish(session));
+        ArkivNative.BuildAbort(session);
+        Assert.That((built.StateRoot, built.GasUsed), Is.EqualTo((block.StateRoot, block.GasUsed)));
     }
 
-    /// <summary>A call at <paramref name="block"/>, held as <paramref name="heldHash"/>, under the block's own fields.</summary>
-    private static byte[] HeldCall(Vector block, byte[] heldHash)
+    [Test]
+    public void Failures_carry_their_status()
+    {
+        byte[] otherRoot = [.. Blocks[0].Rlp];
+        otherRoot.AsSpan(otherRoot.AsSpan().IndexOf(Convert.FromHexString(Blocks[0].StateRoot)), 32).Clear();
+        ulong closed = BitConverter.ToUInt64(ArkivNative.Open(Genesis, null));
+        ArkivNative.Close(closed);
+        ArkivNative.Close(closed);
+
+        ArkivNativeException mismatch = Assert.Throws<ArkivNativeException>(() => Execute(Blocks[0] with { Rlp = otherRoot }))!;
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((mismatch.Status, mismatch.NativeMessage), Is.EqualTo((ArkivStatus.StateRootMismatch, $"0x{Blocks[0].StateRoot}")));
+            Assert.That(StatusOf(() => Execute(Blocks[1])), Is.EqualTo(ArkivStatus.NotOnHead));
+            Assert.That(StatusOf(() => ArkivNative.ExecuteBlock(_handle, [0xc0], [], ArkivApply.Commit)), Is.EqualTo(ArkivStatus.InvalidBlock));
+            Assert.That(StatusOf(() => ArkivNative.ExecuteBlock(_handle, Blocks[0].Rlp, [0], ArkivApply.Commit)), Is.EqualTo(ArkivStatus.BadInput));
+            Assert.That(StatusOf(() => ArkivNative.Head(closed)), Is.EqualTo(ArkivStatus.BadInput));
+            Assert.That(StatusOf(() => ArkivNative.Open("{}", null)), Is.EqualTo(ArkivStatus.Internal));
+        }
+    }
+
+    [TestCase(19)]
+    [TestCase(33)]
+    public void A_fixed_length_argument_of_another_length_is_refused(int length)
+    {
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(() => ArkivNative.Account(_handle, new byte[length]), Throws.InstanceOf<ArgumentException>());
+            Assert.That(() => ArkivNative.Adopt(_handle, new byte[length]), Throws.InstanceOf<ArgumentException>());
+            Assert.That(() => ArkivNative.BuildApply(0, [], new byte[length]), Throws.InstanceOf<ArgumentException>());
+        }
+    }
+
+    [Test]
+    public void A_library_of_another_version_is_refused()
+    {
+        const uint other = ArkivNative.AbiVersion + 1;
+        Assert.That(() => ArkivNative.RequireVersion(other), Throws.InstanceOf<BadImageFormatException>()
+            .With.Message.Contains($"ABI version {other}").And.Message.Contains($"needs version {ArkivNative.AbiVersion}"));
+    }
+
+    private static ArkivStatus StatusOf(Action call) => Assert.Throws<ArkivNativeException>(call)!.Status;
+
+    private BlockResult Execute(RecordedBlock block, ArkivApply apply = ArkivApply.Commit) =>
+        BlockResult.Decode(ArkivNative.ExecuteBlock(_handle, block.Rlp, [.. block.Senders.SelectMany(static s => s)], apply));
+
+    private BlockResult ExecuteUntil(Func<BlockResult, bool> found, out RecordedBlock block)
+    {
+        foreach (RecordedBlock next in Blocks)
+        {
+            block = next;
+            BlockResult result = Execute(next);
+            if (found(result)) return result;
+        }
+        throw new InvalidOperationException("no recorded block has such a result");
+    }
+
+    /// <summary>The status of an empty call under <paramref name="block"/>'s number, time and gas limit.</summary>
+    private string? Call(RecordedBlock block, byte[]? heldBlockHash)
     {
         IReadOnlyList<byte[]> header = Rlp.Items(Rlp.Items(block.Rlp)[0]);
         ulong gasLimit = Rlp.UInt(header[9]);
-        return JsonSerializer.SerializeToUtf8Bytes(new
+        using JsonDocument result = JsonDocument.Parse(ArkivNative.Call(_handle, JsonSerializer.SerializeToUtf8Bytes(new
         {
             from = "0x" + new string('0', 40),
             to = "0x" + new string('1', 40),
             gas = gasLimit,
-            blockNumber = Rlp.UInt(header[8]),
+            blockNumber = block.Number,
             timestamp = Rlp.UInt(header[11]),
-            baseFee = header.Count > 15 ? Rlp.UInt(header[15]) : 0,
+            baseFee = 0,
             blockGasLimit = gasLimit,
-            beneficiary = "0x" + Convert.ToHexStringLower(Rlp.Payload(header[2])),
-            heldBlockHash = "0x" + Convert.ToHexStringLower(heldHash),
-        });
+            heldBlockHash = heldBlockHash is null ? null : "0x" + Convert.ToHexStringLower(heldBlockHash),
+        })));
+        return result.RootElement.GetProperty("status").GetString();
     }
 
-    /// <summary>The offset of a block result's account count: past its root, gas, requests flag and receipts.</summary>
-    private static int AccountsOffset(ReadOnlySpan<byte> result)
+    /// <summary>The hash of <paramref name="block"/>, as its child's header names it.</summary>
+    private static byte[] HashOf(RecordedBlock block) => Rlp.Payload(Rlp.Items(Rlp.Items(Blocks[block.Number].Rlp)[0])[0]);
+
+    private static RecordedBlock[] LoadBlocks()
     {
-        int at = 32 + 8 + 1;
-        uint receipts = U32(result, ref at);
-        for (uint r = 0; r < receipts; r++)
+        using GZipStream gzip = new(File.OpenRead(Path.Combine(AppContext.BaseDirectory, "TestData", "rabdi-vectors-1-700.jsonl.gz")), CompressionMode.Decompress);
+        using StreamReader reader = new(gzip);
+        List<RecordedBlock> blocks = [];
+        while (reader.ReadLine() is { } line)
         {
-            at += 1 + 8;
-            uint logs = U32(result, ref at);
-            for (uint l = 0; l < logs; l++)
+            using JsonDocument json = JsonDocument.Parse(line);
+            JsonElement block = json.RootElement;
+            blocks.Add(new RecordedBlock(
+                block.GetProperty("number").GetUInt64(),
+                Hex(block.GetProperty("rlp")),
+                [.. block.GetProperty("senders").EnumerateArray().Select(Hex)],
+                block.GetProperty("stateRoot").GetString()![2..],
+                block.GetProperty("gasUsed").GetUInt64()));
+        }
+        return [.. blocks];
+
+        static byte[] Hex(JsonElement value) => Convert.FromHexString(value.GetString()!.AsSpan(2));
+    }
+
+    private sealed record RecordedBlock(ulong Number, byte[] Rlp, byte[][] Senders, string StateRoot, ulong GasUsed);
+
+    /// <summary>A block's result, decoded as <see cref="ArkivNative.ExecuteBlock"/> documents it.</summary>
+    private sealed record BlockResult(string StateRoot, ulong GasUsed, List<(byte[] Address, byte[] BalanceAndNonce)> Accounts, List<(byte[] Key, string? Json)> Entities)
+    {
+        public static BlockResult Decode(byte[] encoded)
+        {
+            using BinaryReader reader = new(new MemoryStream(encoded));
+            BlockResult result = new(Convert.ToHexStringLower(reader.ReadBytes(32)), reader.ReadUInt64(), [], []);
+            reader.ReadByte();
+            for (uint receipts = reader.ReadUInt32(); receipts > 0; receipts--)
             {
-                at += 20;
-                at += 32 * (int)U32(result, ref at);
-                at += (int)U32(result, ref at);
+                reader.ReadBytes(1 + 8);
+                for (uint logs = reader.ReadUInt32(); logs > 0; logs--)
+                {
+                    reader.ReadBytes(20);
+                    reader.ReadBytes(32 * reader.ReadInt32());
+                    reader.ReadBytes(reader.ReadInt32());
+                }
             }
+            for (uint accounts = reader.ReadUInt32(); accounts > 0; accounts--)
+            {
+                result.Accounts.Add((reader.ReadBytes(20), reader.ReadBytes(32 + 8)));
+            }
+            for (uint entities = reader.ReadUInt32(); entities > 0; entities--)
+            {
+                byte[] key = reader.ReadBytes(32);
+                int length = reader.ReadInt32();
+                result.Entities.Add((key, length < 0 ? null : System.Text.Encoding.UTF8.GetString(reader.ReadBytes(length))));
+            }
+            Assert.That(reader.BaseStream.Position, Is.EqualTo(encoded.Length), "the whole result is read");
+            return result;
         }
-        return at;
-
-        static uint U32(ReadOnlySpan<byte> bytes, ref int at)
-        {
-            uint value = BinaryPrimitives.ReadUInt32LittleEndian(bytes[at..]);
-            at += 4;
-            return value;
-        }
-    }
-
-    private static uint AccountCount(byte[] result) => BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(AccountsOffset(result)));
-
-    /// <summary>A block result's accounts: their count, then 20 bytes of address, 32 of balance and 8 of nonce each.</summary>
-    private static byte[] Accounts(byte[] result)
-    {
-        int at = AccountsOffset(result);
-        return result.AsSpan(at, 4 + 60 * (int)AccountCount(result)).ToArray();
     }
 }

@@ -1,5 +1,5 @@
-//! vectors BLOCKS.rlp.hex > VECTORS.jsonl — test vectors for the .NET bindings, which have no signature recovery of
-//! their own: per block its RLP, its transactions' senders, and the state root and gas its header carries.
+//! vectors BLOCKS.rlp.hex > VECTORS.jsonl — the C# tests' data, as they cannot recover a sender from its signature: per
+//! block its RLP, its transactions' senders, and the state root and gas its header carries.
 
 use std::io::{BufRead, Write};
 

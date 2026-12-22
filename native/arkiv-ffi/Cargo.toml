@@ -5,13 +5,13 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "C ABI over Arkiv's own executor and GolemDB store, for Nethermind (Nethermind.Arkiv.Bindings)"
+description = "C ABI over Arkiv's own executor and GolemDB store, for Nethermind.Arkiv.Bindings"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 # Every Arkiv crate is pinned to the v1.0.0 release, the one the image ghcr.io/arkiv-network/arkiv-reth:v1.0.0 is built
-# from and this plugin was tested against, so the state transition and the state root are that release's, not a copy.
+# from, so the state transition and the state root are that release's.
 [dependencies]
 arkiv-reth-executor = { git = "https://github.com/Arkiv-Network/arkiv", tag = "v1.0.0" }
 arkiv-reth-statemanager = { git = "https://github.com/Arkiv-Network/arkiv", tag = "v1.0.0" }
@@ -35,8 +35,7 @@ eyre = "0.6"
 alloy-sol-types = "1"
 arkiv-bindings = { git = "https://github.com/Arkiv-Network/arkiv", tag = "v1.0.0" }
 jsonrpsee-types = "0.26"
-# GolemDB's own crates, at the tag arkiv v1.0.0 pins, for the state sync file: writing one from a store and building a
-# store from one.
+# GolemDB's own crates, at the tag Arkiv v1.0.0 pins, to write a store's state to a file and build a store from one.
 golemdb-storage = { git = "https://github.com/Arkiv-Network/golemdb", tag = "v1.0.0" }
 golemdb-storage-mdbx = { git = "https://github.com/Arkiv-Network/golemdb", tag = "v1.0.0" }
 golemdb-cells = { git = "https://github.com/Arkiv-Network/golemdb", tag = "v1.0.0" }

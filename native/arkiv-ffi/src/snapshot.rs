@@ -1,4 +1,4 @@
-//! The state of a store as one file, and a store built from such a file: what state sync sends and installs.
+//! The state of a store as one file, and a store built from such a file.
 //!
 //! The file is `"ARKS"`, the byte `0x01`, then every row of GolemDB's `Cell` table in key order: `key length (u16 BE) ‖
 //! key ‖ value length (u32 BE) ‖ value`. The cells are the whole state: a header's state root commits to them alone, and

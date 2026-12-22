@@ -1,5 +1,4 @@
-//! What crosses the C boundary, and its byte layout. Integers are little-endian unless stated; the host decodes
-//! the same layout in `ArkivNative.cs`.
+//! What crosses the C boundary, and its byte layout. Integers are little-endian unless stated.
 
 use alloy_consensus::TxReceipt as _;
 use alloy_primitives::{Address, B256, U256};
@@ -55,7 +54,7 @@ impl Receipt {
     }
 }
 
-/// An account after the block, read from the committed store.
+/// An account after the block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     pub address: Address,
@@ -138,8 +137,7 @@ pub struct CallRequest {
     pub block_gas_limit: u64,
     #[serde(default)]
     pub beneficiary: Address,
-    /// The canonical child held over the native head, when the host is calling at a live held tip.
-    /// Absent for calls at the committed head for compatibility with older hosts.
+    /// When given, the call is refused unless this block is held over the store's head.
     #[serde(default)]
     pub held_block_hash: Option<B256>,
 }

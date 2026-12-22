@@ -1,10 +1,10 @@
-//! C ABI over Arkiv's own block execution and GolemDB store, for the Nethermind Arkiv plugin.
+//! C ABI over Arkiv's own block execution and GolemDB store.
 //!
 //! Nothing here re-implements Arkiv. A block is executed by reth's Ethereum block executor driven by
 //! `arkiv_reth_executor::ArkivEvmFactory` — the exact executor the `arkiv-reth` node runs — over the same
 //! GolemDB store, and committed through `BlockSeals::adopt`, which commits only a branch whose sealed root is
-//! the root the block's header carries. The host (Nethermind) owns blocks, receipts, peers and the engine API;
-//! this library owns Arkiv's state and its state root.
+//! the root the block's header carries. The host, the program that calls this library, owns blocks, receipts, peers and
+//! the engine API; this library owns Arkiv's state and its state root.
 //!
 //! # Memory
 //!
@@ -13,13 +13,13 @@
 //!
 //! # Threads
 //!
-//! Executions, adoptions and commits of one chain come from one thread at a time: the host's execution lock. The
-//! reads [`arkiv_account`], [`arkiv_call`] and [`arkiv_rpc`] may run beside each other and beside all of those and the
-//! builds. GolemDB gives every operation its own snapshot, so a read blocks no commit and no commit blocks a read; a
-//! read whose commit is no longer the head ends as [`Status::NotOnHead`]. The locks a read shares with the writers (the
-//! handle registry, the held and the unchanged blocks) are taken for a lookup and never while the store works. A read
-//! seals nothing, so it touches neither the seal registry nor [`sealed`]'s record, which is per thread. A read in
-//! progress keeps the pages of its snapshot from being reused, so the store's file can grow meanwhile.
+//! The host executes and adopts the blocks of one chain one at a time. The reads [`arkiv_account`], [`arkiv_call`] and
+//! [`arkiv_rpc`] may run beside that, beside builds and beside each other. GolemDB gives every operation its own
+//! snapshot, so a read blocks no commit and no commit blocks a read; a read whose commit is no longer the head ends as
+//! [`Status::NotOnHead`]. The locks a read shares with the writers (the handle registry, the held and the unchanged
+//! blocks) are taken for a lookup and never while the store works. A read seals nothing, so it touches neither the seal
+//! registry nor [`sealed`]'s record, which is per thread. A read in progress keeps the pages of its snapshot from being
+//! reused, so the store's file can grow meanwhile.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -149,7 +149,7 @@ impl Node {
         let genesis_hash = spec.genesis_hash();
 
         let opened: HostStore = match directory {
-            // Archive history cannot come from GolemDB v1.0.0, which reads at its head only; the host keeps it.
+            // No history is kept: GolemDB v1.0.0 reads at its head only.
             Some(directory) => Arc::new(
                 arkiv_golemdb::GolemDbStore::open(directory, &config, Some(arkiv_golemdb::PruningConfig::new(0)))
                     .map_err(|e| eyre::eyre!("open GolemDB at {}: {e}", directory.display()))?,
@@ -650,8 +650,8 @@ fn guarded(out_ptr: *mut *mut u8, out_len: *mut usize, f: impl FnOnce() -> Resul
 }
 
 /// The version of this library's C ABI and of the behaviour behind it: the exported calls, their arguments and wire
-/// formats, and what each status means. The host refuses a library whose version is not the one it was built for, so
-/// any change of these needs another number.
+/// formats, and what each status means. The bindings refuse a library whose version is not theirs, so any change of these
+/// needs another number, here and in `ArkivNative.AbiVersion`.
 pub const ABI_VERSION: u32 = 4;
 
 /// [`ABI_VERSION`].
@@ -693,10 +693,8 @@ pub unsafe extern "C" fn arkiv_open(
 
 /// Close a chain: its handle leaves the registry; an unknown or already closed handle is ignored. The close waits for
 /// nothing. A call still running on the chain holds a reference of its own until it returns, and a build begun on it
-/// one until the build is finished or aborted; the store closes once the last of them ends. Nethermind's `ArkivChain`
-/// runs the calls of the builds it opens for block production under the lock it replaces and disposes the store under:
-/// disposal aborts the builds it tracks before it closes the chain, and a replacement closes the old handle under that
-/// lock and ends that handle's builds as the new store opens.
+/// one until the build is finished or aborted; the store closes once the last of them ends. The host ends them all before
+/// it opens the directory again.
 #[unsafe(no_mangle)]
 pub extern "C" fn arkiv_close(handle: u64) {
     drop(remove(&NODES, handle));
@@ -875,10 +873,8 @@ pub unsafe extern "C" fn arkiv_build_begin(handle: u64, header_rlp: *const u8, h
 
 /// Apply one EIP-2718 transaction from `sender` (20 bytes) to an open build. Output: its receipt
 /// ([`wire::Receipt::encode_into`]), or with [`Status::InvalidBlock`] the reason Arkiv's executor refused it (or could
-/// not decode it) — the build goes on without it. An error in the arguments (an unknown session, no sender) is reported
-/// before the request reaches any build; an open build stays open after a missing sender. Any other status from the
-/// build itself is fatal: the build
-/// is over (see [`build::BuildSession::apply`]). The host aborts the build on an error of its own.
+/// not decode it) — the build goes on without it, as it does after [`Status::BadInput`] for a missing sender. After any
+/// other status the build is over (see [`build::BuildSession::apply`]), and [`arkiv_build_abort`] frees it.
 ///
 /// # Safety
 /// Pointers valid for their lengths.
@@ -948,9 +944,13 @@ fn text(bytes: &[u8]) -> Result<&str, (Status, String)> {
 
 /// Create in `dir`, which must be missing or empty, the store of `genesis` with the state in `file`, as the block
 /// `hash` (32 bytes) left it. The state is accepted only when the root computed from it is `state_root` (32 bytes):
-/// [`Status::BadInput`] means that the file is not that state. After any failure `dir` does not open as a store.
-/// `control` is as for [`arkiv_export_state`], but a row counts each time it is read and each time it is written, which
-/// is several times for most.
+/// [`Status::BadInput`] means that the file is not that state. A `dir` that is not empty is left as it is. What another
+/// failure leaves does not open as a store, unless it came in the first step, before the state of genesis was cleared:
+/// then `dir` opens at genesis, as an empty one does.
+///
+/// `control` is as for [`arkiv_export_state`], but the stop is seen between two batches of rows, which can take seconds
+/// while the store writes to the disk, and a row counts each time it is read and each time it is written.
+///
 /// Output: `commit (8 LE)`, then every account as `address (20) ‖ balance (32 BE) ‖ nonce (8 LE)`.
 ///
 /// # Safety

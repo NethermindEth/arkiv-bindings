@@ -1,4 +1,4 @@
-//! The shim against the live chain's published facts: Rabdi's genesis block, as its public RPC reports it.
+//! The library over Rabdi, Arkiv's public test network: its genesis block, as its RPC reports it, and its blocks 1-700.
 
 use super::*;
 use reth_evm::execute::{BlockExecutionError, BlockValidationError};
@@ -99,7 +99,7 @@ fn genesis_accounts_are_readable() {
     assert_eq!(node.account(node.head().unwrap().0, address).unwrap().map(|a| a.0), Some(expected));
 }
 
-/// Rabdi blocks 1-700 with their senders, from the plugin tests' fixture (raw RLP, gzipped).
+/// Rabdi blocks 1-700 with their senders.
 pub(super) fn rabdi_blocks() -> Vec<(Block, Vec<Address>)> {
     use alloy_consensus::transaction::SignerRecoverable;
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/rabdi-blocks-1-700.rlp.hex.gz");
@@ -116,8 +116,7 @@ pub(super) fn rabdi_blocks() -> Vec<(Block, Vec<Address>)> {
         .collect()
 }
 
-/// Every account a block writes is reported, with GolemDB's values after the block: the account trie the host keeps
-/// for historical eth_getBalance / eth_getTransactionCount is built from these.
+/// Every account a block writes is reported, with GolemDB's values after the block.
 #[test]
 fn a_block_reports_the_accounts_it_wrote() {
     let node = Node::open(RABDI_GENESIS, None).unwrap();
@@ -338,8 +337,8 @@ fn concurrent_dry_runs_of_one_block_all_finish() {
     }
 }
 
-/// Blocks held rather than committed, each adopted once its child arrives (as the host does at the tip), end in
-/// the same store, with the same results, as blocks committed one by one.
+/// Blocks held rather than committed, each adopted once its child arrives, end in the same store, with the same results,
+/// as blocks committed one by one.
 #[test]
 fn held_blocks_adopted_by_their_children_match_committed_ones() {
     let blocks = rabdi_blocks();
@@ -509,8 +508,8 @@ pub(crate) fn every_entity() -> serde_json::Value {
     serde_json::json!(["*", { "select": select }])
 }
 
-/// Reads on other threads while blocks commit, as the host runs them outside its execution lock: each answers exactly
-/// what its commit holds, or says that the head is another one.
+/// Reads on other threads while blocks commit: each answers exactly what its commit holds, or says that the head is
+/// another one.
 #[test]
 fn reads_beside_an_import_answer_from_their_commit_or_not_on_head() {
     use alloy_consensus::Transaction as _;

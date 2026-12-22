@@ -2,8 +2,7 @@
 //!
 //! This is `arkiv_reth_rpc::arkiv_module` without reth's provider: the host passes the commit and the block number of the
 //! store's head, which is the only block GolemDB v1.0.0 can read at. Requests for any other block are refused with the
-//! same `-32006` the reference node answers; the host serves the historical entity reads it archives itself
-//! before calling here.
+//! same `-32006` the reference node answers.
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::B256;

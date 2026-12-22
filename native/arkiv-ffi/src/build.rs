@@ -113,8 +113,8 @@ impl Node {
                 while let Ok(command) = inbox.recv() {
                     match command {
                         Command::Apply(tx, sender, reply) => {
-                            let nonce = alloy_consensus::Transaction::nonce(&tx);
-                            let outcome = executor.execute_transaction(Recovered::new_unchecked(tx, sender));
+                            let nonce = alloy_consensus::Transaction::nonce(&*tx);
+                            let outcome = executor.execute_transaction(Recovered::new_unchecked(*tx, sender));
                             let answer = match outcome {
                                 Ok(_) => {
                                     taken.push((sender, nonce));
@@ -169,7 +169,7 @@ impl Node {
 }
 
 enum Command {
-    Apply(TransactionSigned, Address, mpsc::Sender<Result<wire::Receipt, (Status, String)>>),
+    Apply(Box<TransactionSigned>, Address, mpsc::Sender<Result<wire::Receipt, (Status, String)>>),
     Finish(mpsc::Sender<Result<wire::BlockResult, (Status, String)>>),
 }
 
@@ -197,7 +197,7 @@ impl BuildSession {
     /// when it refuses it, and the build goes on without it; any other status when the build failed and is over.
     pub fn apply(&self, tx: TransactionSigned, sender: Address) -> Result<wire::Receipt, (Status, String)> {
         let (reply, answer) = mpsc::channel();
-        self.commands.send(Command::Apply(tx, sender, reply)).map_err(|_| ended("has ended"))?;
+        self.commands.send(Command::Apply(Box::new(tx), sender, reply)).map_err(|_| ended("has ended"))?;
         answer.recv().map_err(|_| ended("thread ended"))?
     }
 

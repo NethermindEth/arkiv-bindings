@@ -8,8 +8,10 @@ use alloy_consensus::{SignableTransaction, Transaction as _, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_rlp::{Encodable, Header};
 
+type SentBlock = (Block, Vec<Address>);
+
 /// The first Rabdi block with a user transaction after the purge, and the blocks before it.
-fn first_block_with_a_transfer(blocks: &[(Block, Vec<Address>)]) -> (&[(Block, Vec<Address>)], &(Block, Vec<Address>)) {
+fn first_block_with_a_transfer(blocks: &[SentBlock]) -> (&[SentBlock], &SentBlock) {
     let at = blocks.iter().position(|(block, _)| block.body.transactions.len() > 1).expect("a block with a user transaction");
     (&blocks[..at], &blocks[at])
 }
@@ -40,7 +42,7 @@ fn execute(handle: u64, block: &[u8], senders: &[u8], apply: i32) -> (i32, Strin
     (status, String::from_utf8_lossy(&out).into_owned())
 }
 
-fn commit_all(handle: u64, blocks: &[(Block, Vec<Address>)]) {
+fn commit_all(handle: u64, blocks: &[SentBlock]) {
     for (block, senders) in blocks {
         let (status, message) = execute(handle, &alloy_rlp::encode(block), &sender_bytes(senders), 1);
         assert_eq!(status, Status::Ok as i32, "block {}: {message}", block.header.number);

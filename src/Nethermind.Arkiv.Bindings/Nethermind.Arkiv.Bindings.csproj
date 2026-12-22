@@ -5,10 +5,10 @@
   </PropertyGroup>
 
   <PropertyGroup>
+    <DebugType>embedded</DebugType>
     <Description>C# bindings for Arkiv's executor and GolemDB state store, as arkiv-reth runs them</Description>
     <EmbedUntrackedSources>true</EmbedUntrackedSources>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <IncludeSymbols>true</IncludeSymbols>
     <PackageId>Nethermind.Arkiv.Bindings</PackageId>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/nethermindeth/arkiv-bindings</PackageProjectUrl>
@@ -16,7 +16,6 @@
     <PackageTags>arkiv golemdb ethereum nethermind</PackageTags>
     <RepositoryType>git</RepositoryType>
     <RepositoryUrl>https://github.com/nethermindeth/arkiv-bindings</RepositoryUrl>
-    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
 
   <ItemGroup>

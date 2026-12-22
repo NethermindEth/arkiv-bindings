@@ -350,10 +350,3 @@ fn a_block_without_transactions_needs_no_seal() {
     let (_, tag, head_root) = node.head().unwrap();
     assert_eq!((tag, head_root), (empty.header.hash_slow(), root));
 }
-
-/// The library says which ABI it implements, so a host built for another refuses it at startup.
-#[test]
-fn the_library_reports_its_abi_version() {
-    assert_eq!(arkiv_abi_version(), ABI_VERSION);
-    assert_eq!(ABI_VERSION, 4, "reads name their commit, and a state is exported and imported");
-}

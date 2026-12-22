@@ -104,17 +104,15 @@ fn genesis_accounts_are_readable() {
 
 /// Rabdi blocks 1-700 with their senders.
 pub(super) fn rabdi_blocks() -> Vec<(Block, Vec<Address>)> {
-    use alloy_consensus::transaction::SignerRecoverable;
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/rabdi-blocks-1-700.rlp.hex.gz");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/rabdi-vectors-1-700.jsonl.gz");
     let out = std::process::Command::new("gzip").args(["-dc", path]).output().expect("gzip");
     String::from_utf8(out.stdout)
         .unwrap()
         .lines()
         .map(|line| {
-            let bytes = alloy_primitives::hex::decode(line).unwrap();
-            let block: Block = alloy_rlp::decode_exact(&bytes).unwrap();
-            let senders = block.body.transactions.iter().map(|tx| tx.recover_signer().unwrap()).collect();
-            (block, senders)
+            let vector: serde_json::Value = serde_json::from_str(line).unwrap();
+            let bytes = alloy_primitives::hex::decode(vector["rlp"].as_str().unwrap()).unwrap();
+            (alloy_rlp::decode_exact(&bytes).unwrap(), serde_json::from_value(vector["senders"].clone()).unwrap())
         })
         .collect()
 }

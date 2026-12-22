@@ -1,5 +1,5 @@
-//! vectors BLOCKS.rlp.hex > VECTORS.jsonl — the C# tests' data, as they cannot recover a sender from its signature: per
-//! block its RLP, its transactions' senders, and the state root and gas its header carries.
+//! vectors BLOCKS.rlp.hex > VECTORS.jsonl — the tests' data, from the RLP of one block a line: that RLP, the senders of the
+//! block's transactions, which C# cannot recover from their signatures, and the state root and gas its header carries.
 
 use std::io::{BufRead, Write};
 

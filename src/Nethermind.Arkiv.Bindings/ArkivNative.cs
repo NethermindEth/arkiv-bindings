@@ -223,11 +223,12 @@ public static unsafe partial class ArkivNative
     /// store opens at the block <paramref name="blockHash"/>, whose header has <paramref name="stateRoot"/>.
     /// </summary>
     /// <remarks>
-    /// A file that is not that state fails with <see cref="ArkivStatus.BadInput"/>, and so does the state of genesis, where
-    /// a new store is already. A directory that is not empty is refused and left as it is. What another failed import
-    /// leaves can be deleted: it does not open as a store, or opens at genesis when the import failed in its first step.
-    /// <paramref name="control"/> is as for <see cref="ExportState"/>, but the stop is seen between batches of rows, which
-    /// can take seconds, and a row counts each time it is read and each time it is written.
+    /// A file that is not that state fails with <see cref="ArkivStatus.BadInput"/>, and so does one of a chain with another
+    /// genesis state and the state of genesis, where a new store is already. A directory that is not empty is refused and
+    /// left as it is. What another failed import leaves can be deleted: it does not open as a store, or opens at genesis
+    /// when the import failed in its first step. <paramref name="control"/> is as for <see cref="ExportState"/>, but the
+    /// stop is seen between batches of rows, which can take seconds, and a row counts each time it is read and each time
+    /// it is written.
     /// </remarks>
     /// <returns><c>commit (u64)</c>, then of each account: <c>address (20) | balance (32, big-endian) | nonce (u64)</c></returns>
     public static byte[] ImportState(string genesisJson, string file, string directory, ReadOnlySpan<byte> blockHash, ReadOnlySpan<byte> stateRoot, long[]? control)

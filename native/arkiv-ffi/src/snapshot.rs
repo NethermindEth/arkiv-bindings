@@ -15,7 +15,7 @@ use alloy_primitives::B256;
 use arkiv_golemdb::GolemDbConfig;
 use arkiv_golemdb_state::accounts::{CELL_BALANCE, CELL_NONCE};
 use arkiv_reth_chainspec::ArkivChainSpecParser;
-use golemdb_branch::{CommitId, ROOTS, Roots, read_head_state, write_head};
+use golemdb_branch::{CommitId, ROOTS, Roots, read_head_state, read_roots, write_head};
 use golemdb_cells::{CELL_TRIE_PATH_BYTES, CellChange, CellKey, CellNameRef, CellReader, CellType, CellValue, Cells, Width, system, tables as cell_tables};
 use golemdb_immutable_data::{
     ImmutableDataColumn, ImmutableDataCompression, ImmutableDataConfig, ImmutableDataKey, ImmutableDataRow, ImmutableDataSegment, ImmutableDataStorage,
@@ -110,6 +110,9 @@ pub fn export(dir: &Path, path: &Path, control: Control) -> Result<Vec<u8>, Fail
     let store = MdbxStore::open(dir).map_err(internal)?;
     let tx = store.begin_read().map_err(internal)?;
     let head = read_head_state(&tx).map_err(internal)?;
+    if read_roots(&tx, head.commit_id).map_err(internal)?.is_none() {
+        return Err(internal(format!("the store in {} is not complete: its import did not finish", dir.display())));
+    }
     let mut file = BufWriter::with_capacity(BUFFER, File::create_new(path).map_err(internal)?);
     file.write_all(&MAGIC).map_err(internal)?;
     let (mut rows, mut bytes) = (0u64, MAGIC.len() as u64);
@@ -149,7 +152,7 @@ pub fn import(genesis: &str, path: &Path, dir: &Path, block: B256, state_root: B
     if config.genesis.hash_function != HashAlgorithm::Keccak256 {
         return Err(internal("a state is imported only into a chain whose hash function is Keccak-256"));
     }
-    drop(Node::open(genesis, Some(dir)).map_err(crate::internal)?);
+    let genesis_root = Node::open(genesis, Some(dir)).map_err(crate::internal)?.genesis_root;
     let store = MdbxStore::open(dir).map_err(internal)?;
     clear(&store)?;
 
@@ -160,7 +163,7 @@ pub fn import(genesis: &str, path: &Path, dir: &Path, block: B256, state_root: B
     if root != state_root {
         return Err(refused(format!("its root is {root}, not {state_root}")));
     }
-    import.check_commit(survey.commit)?;
+    import.check_commits(survey.commit, genesis_root)?;
     let index = import.put_index(survey.commit, attributes)?;
     let output = import.accounts(survey.commit)?;
     import.publish(survey.commit, &Roots { state, index }, block, &config, dir)?;
@@ -281,13 +284,16 @@ impl Import<'_> {
     }
 
     /// The commit comes from the first reading of the file, the cells from later ones: the last roots in the store must be
-    /// those of the commit before.
-    fn check_commit(&self, commit: u64) -> Result<(), Failure> {
+    /// those of the commit before. The roots of commit 1, a state root and an index root, are those of the chain's genesis.
+    fn check_commits(&self, commit: u64, genesis_root: B256) -> Result<(), Failure> {
         let tx = self.store.begin_read().map_err(internal)?;
         let roots_of = |commit: u64| CellReader::new(&tx).get(&CellKey::new(system::ROOTS.id, CellNameRef::raw(&commit.to_be_bytes()))).map_err(internal);
-        match (roots_of(commit - 1)?, roots_of(commit)?) {
-            (Some(_), None) => Ok(()),
-            _ => Err(refused("it changed while it was read")),
+        let (Some(_), None) = (roots_of(commit - 1)?, roots_of(commit)?) else {
+            return Err(refused("it changed while it was read"));
+        };
+        match roots_of(1)?.as_ref().and_then(|roots| roots.as_bytes()) {
+            Some(roots) if roots.starts_with(genesis_root.as_slice()) => Ok(()),
+            _ => Err(refused(format!("it is of another chain: its first commit does not have the genesis state root {genesis_root}"))),
         }
     }
 

@@ -228,8 +228,14 @@ fn a_file_that_is_not_the_state_is_refused() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // What says nothing about the file is not its fault.
     let path = scratch.file("state", state);
+    let mut other: serde_json::Value = serde_json::from_str(RABDI_GENESIS).unwrap();
+    other["alloc"].as_object_mut().unwrap().values_mut().next().unwrap()["balance"] = "0x7".into();
+    let (status, message) = import(&other.to_string(), &path, &scratch.0.join("other"), *block, *root, Control::default()).unwrap_err();
+    assert!(status == Status::BadInput && message.contains("another chain"), "a chain with another genesis: {message}");
+    assert!(Node::open(&other.to_string(), Some(&scratch.0.join("other"))).is_err());
+
+    // What says nothing about the file is not its fault.
     let occupied = |name: &str| import(RABDI_GENESIS, &path, &scratch.0.join(name), *block, *root, Control::default());
     assert_eq!(occupied("").unwrap_err().0, Status::Internal, "a directory that holds something");
     assert_eq!(import(RABDI_GENESIS, &scratch.0.join("missing"), &scratch.0.join("store"), *block, *root, Control::default()).unwrap_err().0, Status::Internal);
@@ -418,6 +424,9 @@ fn a_stopped_import_leaves_nothing_that_opens() {
                 assert_eq!(status, Status::Cancelled, "stopped after {stop_at} of {all} rows: {message}");
                 assert!((stop_at..=all).contains(&reached), "stopped after {stop_at} of {all} rows, at {reached}");
                 assert!(open(&dir).is_err(), "stopped after {stop_at} of {all} rows, the directory opens as a store");
+                let file = dir.join("state");
+                assert_eq!(export(&dir, &file, Control::default()).unwrap_err().0, Status::Internal);
+                assert!(!file.exists(), "stopped after {stop_at} of {all} rows, the directory exports a state");
             });
         }
     });

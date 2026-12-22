@@ -12,27 +12,35 @@ using System.Buffers.Binary;
 using System.Numerics;
 using Nethermind.Arkiv.Native;
 
-byte[] opened = ArkivNative.Open(File.ReadAllText("genesis.json"), "store");
-ulong chain = BinaryPrimitives.ReadUInt64LittleEndian(opened);
+byte[] block = File.ReadAllBytes("block.rlp");
+byte[] senders = File.ReadAllBytes("senders"); // 20 bytes each
+byte[] address = Convert.FromHexString(args[0]);
 
-byte[] result = ArkivNative.ExecuteBlock(chain, blockRlp, senders, ArkivApply.Commit);
-Console.WriteLine($"State root: {Convert.ToHexString(result.AsSpan(0, 32))}");
+ulong chain = BinaryPrimitives.ReadUInt64LittleEndian(ArkivNative.Open(File.ReadAllText("genesis.json"), "store"));
+try
+{
+    byte[] result = ArkivNative.ExecuteBlock(chain, block, senders, ArkivApply.Commit);
+    Console.WriteLine($"State root: {Convert.ToHexString(result.AsSpan(0, 32))}");
 
-ulong commit = BinaryPrimitives.ReadUInt64LittleEndian(ArkivNative.Head(chain));
-byte[] account = ArkivNative.Account(chain, commit, address);
-Console.WriteLine($"Balance: {new BigInteger(account.AsSpan(1, 32), isUnsigned: true, isBigEndian: true)}");
-ArkivNative.Close(chain);
+    ulong commit = BinaryPrimitives.ReadUInt64LittleEndian(ArkivNative.Head(chain));
+    byte[] account = ArkivNative.Account(chain, commit, address);
+    Console.WriteLine($"Balance: {new BigInteger(account.AsSpan(1, 32), isUnsigned: true, isBigEndian: true)}");
+}
+finally
+{
+    ArkivNative.Close(chain);
+}
 ```
 
 Each member's documentation gives the layout of the bytes it returns.
 
 ## Platforms
 
-linux-x64 and linux-arm64 with glibc 2.35 or later, osx-arm64 and osx-x64 with macOS 15 or later. There is no library for
-Windows, where Arkiv's reth fork does not build.
+linux-x64 and linux-arm64 with glibc 2.35 or later, osx-arm64 and osx-x64 with macOS 15 or later. Arkiv's reth fork does
+not build on Windows.
 
-An application published for one platform has the library beside it, and others have it in `runtimes/<rid>/native`:
-replace that file to run another build of it.
+An application published for one platform has the library beside it, others in `runtimes/<rid>/native`: replace that file
+to run another build. A single file with the library inside must be published again.
 
 ## Build and test
 
@@ -53,15 +61,17 @@ trusted-publishing policy for `test-publish.yml` on int.nugettest.org or nuget.o
 
 1. Set the version in `src/Directory.Build.props`. For another Arkiv release, change the tags in
    `native/arkiv-ffi/Cargo.toml` and generate the notices again.
-2. Run **Build libarkiv_ffi** with *Create a pull request*, and merge the pull request with the libraries it opens. No
-   check starts on it by itself: close and reopen it to start them.
+2. Run **Build libarkiv_ffi** with *Create a pull request*. Close and reopen the one it opens, to start its checks, and
+   merge it.
 3. Run **Test / Publish** on `main` with *Staging*, then on the same commit with *Production*. It tests the committed
-   libraries on their platforms and refuses ones built from other source.
+   libraries on their platforms and refuses ones built from other source. If `main` moved after *Staging*, start again
+   there, with a new version if the feed has the old one. If a push ends without an answer, run the failed job again
+   unless the version is on the feed.
 
 ## License
 
-This project is licensed under the [MIT](https://github.com/nethermindeth/arkiv-bindings/blob/main/LICENSE) license.
+This project's license is [MIT](https://github.com/nethermindeth/arkiv-bindings/blob/main/LICENSE).
 
-The package also ships prebuilt libraries, which link Arkiv, its reth fork and their dependencies. The package's
-[THIRD-PARTY-NOTICES](https://github.com/nethermindeth/arkiv-bindings/blob/main/THIRD-PARTY-NOTICES) has their licenses;
+The libraries in the package link Arkiv, its reth fork and their dependencies, whose licenses are in
+[THIRD-PARTY-NOTICES](https://github.com/nethermindeth/arkiv-bindings/blob/main/THIRD-PARTY-NOTICES).
 `cargo about generate about.hbs -o ../../THIRD-PARTY-NOTICES` in `native/arkiv-ffi` generates it.

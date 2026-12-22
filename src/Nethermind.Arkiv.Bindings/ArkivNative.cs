@@ -67,7 +67,7 @@ public static unsafe partial class ArkivNative
     /// <summary>The version of the library's interface these bindings are written for.</summary>
     internal const uint AbiVersion = 4;
 
-    static ArkivNative() => AssemblyLoadContext.Default.ResolvingUnmanagedDll += OnResolvingUnmanagedDll;
+    static ArkivNative() => AssemblyLoadContext.GetLoadContext(typeof(ArkivNative).Assembly)!.ResolvingUnmanagedDll += OnResolvingUnmanagedDll;
 
     /// <summary>Loads the library and checks its version, as <see cref="Open"/> does first.</summary>
     /// <exception cref="DllNotFoundException">There is no library for this platform, or it does not load.</exception>

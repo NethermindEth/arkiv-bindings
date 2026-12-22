@@ -6,6 +6,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.Loader;
 using System.Text.Json;
 using NUnit.Framework;
 
@@ -208,6 +210,14 @@ public class ArkivNativeTests
         Assert.That(ArkivNative.EnsureLoaded, Throws.Nothing);
         Assert.That(() => ArkivNative.RequireVersion(other), Throws.InstanceOf<BadImageFormatException>()
             .With.Message.Contains($"ABI version {other}").And.Message.Contains($"needs version {ArkivNative.AbiVersion}"));
+    }
+
+    [Test]
+    public void An_assembly_in_a_load_context_of_its_own_finds_the_library()
+    {
+        Assembly isolated = new AssemblyLoadContext("isolated").LoadFromAssemblyPath(typeof(ArkivNative).Assembly.Location);
+        MethodInfo ensureLoaded = isolated.GetType(typeof(ArkivNative).FullName!)!.GetMethod(nameof(ArkivNative.EnsureLoaded))!;
+        Assert.That(() => ensureLoaded.Invoke(null, null), Throws.Nothing);
     }
 
     private static ArkivStatus StatusOf(Action call) => Assert.Throws<ArkivNativeException>(call)!.Status;

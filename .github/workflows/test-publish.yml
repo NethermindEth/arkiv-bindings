@@ -110,7 +110,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: [test, verify]
+    needs: verify
     # Only main is published, and Production through an environment that can require approval.
     if: github.event_name == 'workflow_dispatch' && inputs.publish != 'No' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest

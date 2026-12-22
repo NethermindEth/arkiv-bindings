@@ -19,8 +19,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- libarkiv_ffi per platform, committed by the build-arkiv-ffi workflow (Git LFS). -->
-    <None Update="runtimes/*/native/libarkiv_ffi.so;runtimes/*/native/libarkiv_ffi.dylib">
+    <!-- libarkiv_ffi per platform, committed by the build-arkiv-ffi workflow (Git LFS). The publish job checks these four. -->
+    <None Update="runtimes/linux-x64/native/libarkiv_ffi.so;runtimes/linux-arm64/native/libarkiv_ffi.so;runtimes/osx-x64/native/libarkiv_ffi.dylib;runtimes/osx-arm64/native/libarkiv_ffi.dylib">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Pack>true</Pack>
       <PackagePath>%(RelativeDir)%(Filename)%(Extension)</PackagePath>

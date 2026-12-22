@@ -188,7 +188,8 @@ public static unsafe partial class ArkivNative
     /// </summary>
     /// <remarks>
     /// <paramref name="control"/> is null or two values, both accessed atomically during the call: set the first to
-    /// stop the work (<see cref="ArkivStatus.Cancelled"/>), and read the rows done so far from the second.
+    /// stop the work (<see cref="ArkivStatus.Cancelled"/>), and read the rows done so far from the second. A failure may
+    /// leave an unfinished file.
     /// </remarks>
     /// <returns><c>commit (u64) | state root (32) | rows (u64) | bytes (u64)</c></returns>
     public static byte[] ExportState(string directory, string file, long* control)
@@ -209,8 +210,9 @@ public static unsafe partial class ArkivNative
     /// store opens at the block <paramref name="blockHash"/>, whose header has <paramref name="stateRoot"/>.
     /// </summary>
     /// <remarks>
-    /// A file that is not that state fails with <see cref="ArkivStatus.BadInput"/>. Delete the directory after any
-    /// failure. <paramref name="control"/> is as for <see cref="ExportState"/>.
+    /// A file that is not that state fails with <see cref="ArkivStatus.BadInput"/>. After any failure the directory does not
+    /// open as a store; delete it. <paramref name="control"/> is as for <see cref="ExportState"/>, but a row counts each time
+    /// it is read or written, which is several times for most.
     /// </remarks>
     /// <returns><c>commit (u64)</c>, then of each account: <c>address (20) | balance (32, big-endian) | nonce (u64)</c></returns>
     public static byte[] ImportState(string genesisJson, string file, string directory, ReadOnlySpan<byte> blockHash, ReadOnlySpan<byte> stateRoot, long* control)

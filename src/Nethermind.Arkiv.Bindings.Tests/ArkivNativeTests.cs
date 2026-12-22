@@ -115,6 +115,56 @@ public unsafe class ArkivNativeTests
     }
 
     [Test]
+    public void An_exported_state_imports_into_a_store_that_goes_on_from_its_block()
+    {
+        string directory = Directory.CreateTempSubdirectory("arkiv-bindings-").FullName;
+        string store = Path.Combine(directory, "store"), file = Path.Combine(directory, "state");
+        string imported = Path.Combine(directory, "imported"), refused = Path.Combine(directory, "refused"), stopped = Path.Combine(directory, "stopped");
+        try
+        {
+            ArkivNative.Close(_handle);
+            _handle = BitConverter.ToUInt64(ArkivNative.Open(Genesis, store));
+            BlockResult last = ExecuteUntil(static r => r.Accounts.Count > 0, out RecordedBlock block);
+            byte[] head = ArkivNative.Head(_handle), hash = head[8..40], root = head[40..72];
+            ArkivNative.Close(_handle);
+
+            long* control = stackalloc long[2] { 0, 0 };
+            byte[] exported = ArkivNative.ExportState(store, file, control);
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(exported.AsSpan(0, 40).ToArray(), Is.EqualTo((byte[])[.. head[..8], .. root]), "commit and state root");
+                Assert.That((BitConverter.ToInt64(exported, 40), BitConverter.ToInt64(exported, 48)), Is.EqualTo((control[1], new FileInfo(file).Length)), "rows and bytes");
+            }
+
+            control[0] = 1;
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(StatusOf(() => ArkivNative.ImportState(Genesis, file, refused, hash, hash, null)), Is.EqualTo(ArkivStatus.BadInput), "another state root");
+                Assert.That(StatusOf(() => ArkivNative.ImportState(Genesis, file, stopped, hash, root, control)), Is.EqualTo(ArkivStatus.Cancelled));
+                Assert.That(StatusOf(() => ArkivNative.Open(Genesis, refused)), Is.EqualTo(ArkivStatus.Internal), "what a refused import leaves");
+                Assert.That(StatusOf(() => ArkivNative.Open(Genesis, stopped)), Is.EqualTo(ArkivStatus.Internal), "what a stopped import leaves");
+            }
+
+            byte[] result = ArkivNative.ImportState(Genesis, file, imported, hash, root, null);
+            byte[][] accounts = [.. result.Skip(8).Chunk(20 + 32 + 8)];
+            _handle = BitConverter.ToUInt64(ArkivNative.Open(Genesis, imported));
+            ulong commit = Commit;
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(ArkivNative.Head(_handle), Is.EqualTo((byte[])[.. result[..8], .. hash, .. root, .. hash]));
+                Assert.That(accounts.Select(a => ArkivNative.Account(_handle, commit, a.AsSpan(0, 20))), Is.EqualTo(accounts.Select(static a => (byte[])[1, .. a[20..]])), "the accounts listed");
+                Assert.That(last.Accounts.Select(static a => (byte[])[.. a.Address, .. a.BalanceAndNonce]), Is.SubsetOf(accounts), "the accounts the last block wrote");
+                Assert.That(Execute(Blocks[block.Number]).StateRoot, Is.EqualTo(Blocks[block.Number].StateRoot), "the next block");
+            }
+        }
+        finally
+        {
+            ArkivNative.Close(_handle);
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Test]
     public void Failures_carry_their_status()
     {
         byte[] otherRoot = [.. Blocks[0].Rlp];

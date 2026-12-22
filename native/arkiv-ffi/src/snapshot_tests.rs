@@ -8,7 +8,7 @@ use arkiv_golemdb_state::accounts::{CELL_BALANCE, CELL_NONCE};
 use golemdb_branch::read_head_state;
 use golemdb_cells::{CellChange, CellKey, CellKind, CellNameRef, CellValue, Cells, reserved, system, tables as cell_tables};
 use golemdb_index::{Index, IndexTerm, PostingChange, tables as index_tables};
-use golemdb_merkle::{Keccak256Hasher, RootRef};
+use golemdb_merkle::{HashProvider as _, Keccak256Hasher, RootRef};
 use golemdb_storage::{MemoryStore, ReadCursor, ReadTransaction, Store as _, Table, WriteTransaction};
 use golemdb_storage_mdbx::MdbxStore;
 use std::collections::BTreeMap;
@@ -187,12 +187,19 @@ fn a_file_that_is_not_the_state_is_refused() {
         let row = rows.iter_mut().find(|(key, _)| key[..8] == record.to_be_bytes()).unwrap();
         row.1 = CellValue::from_bytes(&[7; 128]).encoded_bytes().to_vec();
     };
+    // Earlier roots whose hashes all fall into the first of the three parts their number asks for.
+    let crowded = |rows: &mut Rows| {
+        let names = (1_000u64..).map(|commit| CellKey::new(system::ROOTS.id, CellNameRef::raw(&commit.to_be_bytes())).encode());
+        let first_part = names.filter(|key| Keccak256Hasher.hash(key)[0] < 0x55).take(21_000);
+        rows.extend(first_part.map(|key| (key, CellValue::from_bytes(&[7; 64]).encoded_bytes().to_vec())));
+        rows.sort();
+    };
     let another_root = "its root is";
     let scratch = Scratch::new();
     let new = scratch.0.join("new");
     drop(open(&new).unwrap());
     let (genesis, genesis_root) = exported(&new, &scratch);
-    let cases: [(&str, Vec<u8>, B256, &str); 17] = [
+    let cases: [(&str, Vec<u8>, B256, &str); 18] = [
         ("the state of genesis", genesis, genesis_root, "genesis"),
         ("one flipped byte in a value", changed(&|rows| *rows[user].1.last_mut().unwrap() ^= 1), *root, another_root),
         ("one missing row", changed(&|rows| drop(rows.remove(user))), *root, another_root),
@@ -208,6 +215,7 @@ fn a_file_that_is_not_the_state_is_refused() {
         ("another version", patched(4, &[2]), *root, "version 1"),
         ("a long row among the records' keys", changed(&|rows| long(rows, system::RECORD_KEYS.id)), *root, "is over 128 bytes"),
         ("a long row among the earlier roots", changed(&|rows| long(rows, system::ROOTS.id)), *root, "is over 128 bytes"),
+        ("too many rows in one part", changed(&crowded), *root, "not spread"),
         ("a key over the limit", patched(5, &u16::MAX.to_be_bytes()), *root, "over the limit"),
         ("a value over the limit", patched(first_value, &(128 * 1024 + 2u32).to_be_bytes()), *root, "over the limit"),
     ];

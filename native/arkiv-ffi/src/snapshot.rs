@@ -266,6 +266,9 @@ impl Import<'_> {
                     if part_of(&hash, parts) == part {
                         sorted.push((hash, key, value));
                     }
+                    if sorted.len() as u64 > 2 * SORTED_ROWS {
+                        return Err(refused("the hashes of its keys are not spread evenly"));
+                    }
                 }
                 sorted.sort_unstable_by_key(|cell| cell.0);
                 root = self.put_in_order(survey.commit, root, sorted.into_iter().map(|(_, key, value)| Ok((key, value))))?;

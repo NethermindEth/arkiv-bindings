@@ -923,7 +923,7 @@ pub extern "C" fn arkiv_build_abort(session: u64) {
 /// (32) ‖ rows (8 LE) ‖ bytes (8 LE)`.
 ///
 /// `control` is null, or two values both sides access atomically: the host sets the first to non-zero to stop the
-/// work ([`Status::Cancelled`]), and reads the rows done so far from the second.
+/// work ([`Status::Cancelled`]), and reads the rows done so far from the second, to which they are added.
 ///
 /// # Safety
 /// Pointers must be valid for their lengths, and `control` for the whole call.

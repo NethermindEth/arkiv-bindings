@@ -201,7 +201,8 @@ public static unsafe partial class ArkivNative
     /// <remarks>
     /// <paramref name="control"/> is null or two values for another thread, which uses <see cref="Volatile"/> on them
     /// during the call: it sets the first to 1 to stop the work (<see cref="ArkivStatus.Cancelled"/>), and reads the rows
-    /// done so far from the second. A failure may leave an unfinished file.
+    /// done so far from the second. They are added to what the array holds, so each call needs a new array or one set to
+    /// zero. A failure may leave an unfinished file.
     /// </remarks>
     /// <returns><c>commit (u64) | state root (32) | rows (u64) | bytes (u64)</c></returns>
     public static byte[] ExportState(string directory, string file, long[]? control)

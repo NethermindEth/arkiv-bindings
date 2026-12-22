@@ -20,7 +20,7 @@
 
   <ItemGroup>
     <!-- libarkiv_ffi per platform, committed by the build-arkiv-ffi workflow (Git LFS). -->
-    <None Update="runtimes/*/native/*">
+    <None Update="runtimes/*/native/libarkiv_ffi.so;runtimes/*/native/libarkiv_ffi.dylib">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Pack>true</Pack>
       <PackagePath>%(RelativeDir)%(Filename)%(Extension)</PackagePath>
@@ -31,12 +31,5 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Nethermind.Arkiv.Bindings.Tests" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Include="Microsoft.SourceLink.GitHub">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
-    </PackageReference>
   </ItemGroup>
 </Project>

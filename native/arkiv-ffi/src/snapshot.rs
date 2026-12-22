@@ -11,10 +11,11 @@ use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Wr
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::B256;
 use arkiv_golemdb::GolemDbConfig;
+use arkiv_golemdb_state::accounts::{CELL_BALANCE, CELL_NONCE};
 use golemdb_branch::{CommitId, ROOTS, Roots, read_head_state, write_head};
-use golemdb_cells::{CELL_TRIE_PATH_BYTES, CellChange, CellKey, CellType, CellValue, Cells, Width, system, tables as cell_tables};
+use golemdb_cells::{CELL_TRIE_PATH_BYTES, CellChange, CellKey, CellNameRef, CellReader, CellType, CellValue, Cells, Width, system, tables as cell_tables};
 use golemdb_immutable_data::{
     ImmutableDataColumn, ImmutableDataCompression, ImmutableDataConfig, ImmutableDataKey, ImmutableDataRow, ImmutableDataSegment, ImmutableDataStorage,
 };
@@ -130,7 +131,9 @@ pub fn export(dir: &Path, path: &Path, control: Control) -> Result<Vec<u8>, Fail
 ///
 /// GolemDB creates the store itself, at genesis: its format rows, its identity and the tagged commits 0 and 1 are its
 /// own. The state then replaces genesis', the root is compared, and the last transaction publishes the head. Until that
-/// one the head has no roots, and a directory in that state does not open.
+/// one the head has no roots, and a directory in that state does not open. So nothing may fail after it.
+///
+/// The file may change meanwhile. Once the root is right, all that follows from the cells is read from the store.
 pub fn import(genesis: &str, path: &Path, dir: &Path, block: B256, state_root: B256, control: Control) -> Result<Vec<u8>, Failure> {
     let file = File::open(path).map_err(|e| internal(format!("{}: {e}", path.display())))?;
     if dir.read_dir().is_ok_and(|mut entries| entries.next().is_some()) {
@@ -140,32 +143,26 @@ pub fn import(genesis: &str, path: &Path, dir: &Path, block: B256, state_root: B
     let config = crate::golemdb_config(&node.spec).map_err(crate::internal)?;
     drop(node);
     let store = MdbxStore::open(dir).map_err(internal)?;
-    clear(&store, &STATE)?;
+    clear(&store)?;
 
     let import = Import { max_value: 1 + config.genesis.cell_limits.max_bytes_len as usize, store, file: &file, control };
     let survey = import.survey()?;
-    let state = import.put_cells(&survey)?;
+    let (state, attributes) = import.put_cells(&survey)?;
     let root = B256::from(state.hash(&Keccak256Hasher));
     if root != state_root {
         return Err(refused(format!("its root is {root}, not {state_root}")));
     }
-    let index = import.put_index(&survey)?;
+    import.check_commit(survey.commit)?;
+    let index = import.put_index(survey.commit, attributes)?;
+    let output = import.accounts(survey.commit)?;
     import.publish(survey.commit, &Roots { state, index }, block, &config, dir)?;
-
-    let accounts = import.accounts(&survey)?;
-    drop(import);
-    let output = read_accounts(genesis, dir, (survey.commit, block, state_root, block), &accounts, control);
-    if output.is_err() {
-        // The head is published by now, so its roots go again.
-        MdbxStore::open(dir).map_err(internal).and_then(|store| clear(&store, &[ROOTS]))?;
-    }
-    output
+    Ok(output)
 }
 
-/// Delete every row of `tables`, of which a store this new has few.
-fn clear(store: &MdbxStore, tables: &[Table]) -> Result<(), Failure> {
+/// Delete every row of the state, of which a store this new has few.
+fn clear(store: &MdbxStore) -> Result<(), Failure> {
     let mut tx = store.begin_write().map_err(internal)?;
-    for &table in tables {
+    for table in STATE {
         let mut keys = Vec::new();
         let mut rows = tx.cursor(table, b"").map_err(internal)?;
         while let Some((key, _)) = rows.next().map_err(internal)? {
@@ -177,26 +174,6 @@ fn clear(store: &MdbxStore, tables: &[Table]) -> Result<(), Failure> {
         }
     }
     tx.commit().map_err(internal)
-}
-
-/// Open the finished store, check its head, and read the accounts out: `commit (8 LE)`, then each account's
-/// `address (20) ‖ balance (32 BE) ‖ nonce (8 LE)`.
-fn read_accounts(genesis: &str, dir: &Path, expected: (u64, B256, B256, B256), addresses: &[Address], control: Control) -> Result<Vec<u8>, Failure> {
-    let node = Node::open(genesis, Some(dir)).map_err(crate::internal)?;
-    let (commit, block, root, tag) = node.head_and_tag().map_err(crate::internal)?;
-    if (commit, block, root, tag) != expected {
-        return Err(internal(format!("the new store's head is {commit}, {tag}, {root}")));
-    }
-    let mut out = commit.to_le_bytes().to_vec();
-    for &address in addresses {
-        control.done(1)?;
-        if let Some((balance, nonce)) = node.account(commit, address)? {
-            out.extend_from_slice(address.as_slice());
-            out.extend_from_slice(&balance.to_be_bytes::<32>());
-            out.extend_from_slice(&nonce.to_le_bytes());
-        }
-    }
-    Ok(out)
 }
 
 /// Rows of the file that follow each other.
@@ -215,8 +192,6 @@ struct Survey {
     record_keys: Section,
     before: Section,
     after: Section,
-    /// Index entries: one per attribute.
-    postings: u64,
 }
 
 struct Import<'a> {
@@ -228,11 +203,11 @@ struct Import<'a> {
 
 impl Import<'_> {
     fn survey(&self) -> Result<Survey, Failure> {
-        let mut survey = Survey { commit: 0, roots: Section::default(), record_keys: Section::default(), before: Section::default(), after: Section::default(), postings: 0 };
+        let mut survey = Survey { commit: 0, roots: Section::default(), record_keys: Section::default(), before: Section::default(), after: Section::default() };
         let mut rows = self.rows(Section { offset: 0, rows: u64::MAX })?;
         rows.magic()?;
         let mut offset = rows.offset;
-        while let Some((key, value)) = rows.next()? {
+        while let Some((key, _)) = rows.next()? {
             let record = key.record_id();
             let section = match record {
                 id if id == system::ROOTS.id => &mut survey.roots,
@@ -244,7 +219,6 @@ impl Import<'_> {
                 section.offset = offset;
             }
             section.rows += 1;
-            survey.postings += u64::from(value.is_indexable());
             if record == system::ROOTS.id
                 && let Ok(commit) = <[u8; 8]>::try_from(key.name().as_bytes())
             {
@@ -255,8 +229,8 @@ impl Import<'_> {
             }
             offset = rows.offset;
         }
-        if survey.commit == 0 {
-            return Err(refused("it has no roots of an earlier commit"));
+        if survey.commit <= 1 {
+            return Err(refused("it is not past genesis, where a new store is already"));
         }
         Ok(survey)
     }
@@ -270,8 +244,9 @@ impl Import<'_> {
 
     /// Put every cell and build the state trie, a batch of neighbouring leaves at a time: a batch writes every branch
     /// over its leaves again. A leaf sits at `record id ‖ hash of the cell's key`, so the file's order does for the small
-    /// records, but not for `#roots` and `#recordKeys`, which grow with the chain.
-    fn put_cells(&self, survey: &Survey) -> Result<StateRoot, Failure> {
+    /// records, but not for `#roots` and `#recordKeys`, which grow with the chain. Returns the root and the number of
+    /// attributes.
+    fn put_cells(&self, survey: &Survey) -> Result<(StateRoot, u64), Failure> {
         let mut root = self.put_in_order(survey.commit, RootRef::Empty, self.cells(survey.before)?)?;
         for section in [survey.roots, survey.record_keys] {
             let parts = section.rows.div_ceil(SORTED_ROWS);
@@ -288,7 +263,21 @@ impl Import<'_> {
                 root = self.put_in_order(survey.commit, root, sorted.into_iter().map(|(_, key, value)| Ok((key, value))))?;
             }
         }
-        self.put_in_order(survey.commit, root, self.cells(survey.after)?)
+        let mut attributes = 0;
+        let after = self.cells(survey.after)?.inspect(|cell| attributes += u64::from(matches!(cell, Ok((_, value)) if value.is_indexable())));
+        root = self.put_in_order(survey.commit, root, after)?;
+        Ok((root, attributes))
+    }
+
+    /// The commit comes from the first reading of the file, the cells from later ones: the last roots in the store must be
+    /// those of the commit before.
+    fn check_commit(&self, commit: u64) -> Result<(), Failure> {
+        let tx = self.store.begin_read().map_err(internal)?;
+        let roots_of = |commit: u64| CellReader::new(&tx).get(&CellKey::new(system::ROOTS.id, CellNameRef::raw(&commit.to_be_bytes()))).map_err(internal);
+        match (roots_of(commit - 1)?, roots_of(commit)?) {
+            (Some(_), None) => Ok(()),
+            _ => Err(refused("it changed while it was read")),
+        }
     }
 
     fn cells(&self, section: Section) -> Result<impl Iterator<Item = Result<(CellKey, CellValue), Failure>>, Failure> {
@@ -333,30 +322,66 @@ impl Import<'_> {
         Ok(())
     }
 
-    /// Index every attribute under its name and value, as a seal does, in the order of the index trie's leaves.
-    fn put_index(&self, survey: &Survey) -> Result<IndexRoot, Failure> {
+    /// Index the store's `attributes` under name and value, as a seal does, in the order of the index trie's leaves.
+    fn put_index(&self, commit: u64, attributes: u64) -> Result<IndexRoot, Failure> {
         let mut root = RootRef::Empty;
-        let parts = survey.postings.div_ceil(SORTED_ROWS);
+        let parts = attributes.div_ceil(SORTED_ROWS);
         for part in 0..parts {
-            let mut terms: BTreeMap<(Hash, IndexTerm), Vec<u64>> = BTreeMap::new();
-            let mut rows = self.rows(survey.after)?;
-            while let Some((key, value)) = rows.next()? {
-                if !value.is_indexable() {
-                    continue;
-                }
-                let term = IndexTerm::from_cell_name(key.name(), value.as_view()).map_err(refused)?;
-                let path = term.routing_path(&Keccak256Hasher);
-                if part_of(&path, parts) == part {
-                    terms.entry((path, term)).or_default().push(key.record_id());
-                }
-            }
+            let terms = self.terms(part, parts)?;
             let postings = terms.into_iter().flat_map(|((_, term), records)| records.into_iter().map(move |record_id| Ok(PostingChange::Add { term: term.clone(), record_id })));
             self.in_batches(postings, |_| 0, |tx, batch| {
-                root = Index::new(&Keccak256Hasher).apply(tx, survey.commit, root, batch).map_err(internal)?.root;
+                root = Index::new(&Keccak256Hasher).apply(tx, commit, root, batch).map_err(internal)?.root;
                 Ok(())
             })?;
         }
         Ok(root)
+    }
+
+    /// The terms in one of `parts` of the index trie, each with its records. The transaction ends with the reading: while
+    /// one is open, the writes cannot use freed pages again and the store's file grows.
+    fn terms(&self, part: u64, parts: u64) -> Result<BTreeMap<(Hash, IndexTerm), Vec<u64>>, Failure> {
+        let mut terms: BTreeMap<_, Vec<u64>> = BTreeMap::new();
+        let tx = self.store.begin_read().map_err(internal)?;
+        let mut cells = tx.cursor(cell_tables::CELL, &(system::RECORD_KEYS.id + 1).to_be_bytes()).map_err(internal)?;
+        while let Some((key, value)) = cells.next().map_err(internal)? {
+            self.control.done(1)?;
+            let value = CellValue::parse(value).map_err(internal)?;
+            if !value.is_indexable() {
+                continue;
+            }
+            let key = CellKey::decode(&key).map_err(internal)?;
+            let term = IndexTerm::from_cell_name(key.name(), value.as_view()).map_err(internal)?;
+            let path = term.routing_path(&Keccak256Hasher);
+            if part_of(&path, parts) == part {
+                terms.entry((path, term)).or_default().push(key.record_id());
+            }
+        }
+        Ok(terms)
+    }
+
+    /// What the import returns: `commit (8 LE)`, then every account in the store as `address (20) ‖ balance (32 BE) ‖ nonce
+    /// (8 LE)`. `#recordKeys` names every record's key, and an account's is its address after twelve zero bytes.
+    fn accounts(&self, commit: u64) -> Result<Vec<u8>, Failure> {
+        let mut out = commit.to_le_bytes().to_vec();
+        let tx = self.store.begin_read().map_err(internal)?;
+        let cells = CellReader::new(&tx);
+        let malformed = || internal("malformed account record");
+        for cell in cells.scan_record(system::RECORD_KEYS.id).map_err(internal)? {
+            self.control.done(1)?;
+            let (key, record) = cell.map_err(internal)?;
+            let Some(address) = key.name().as_bytes().strip_prefix(&[0; 12]) else { continue };
+            let record = record.as_u64().ok_or_else(malformed)?;
+            let read = |name: &str| cells.get(&CellKey::new(record, CellNameRef::raw(name.as_bytes()))).map_err(internal);
+            // As `read_account`: an account is a record with a balance or a nonce, and the one it lacks is zero.
+            let (balance, nonce) = (read(CELL_BALANCE)?, read(CELL_NONCE)?);
+            if balance.is_none() && nonce.is_none() {
+                continue;
+            }
+            out.extend_from_slice(address);
+            out.extend(balance.map_or(Some([0; 32]), |cell| cell.as_u256_be()).ok_or_else(malformed)?);
+            out.extend(nonce.map_or(Some(0), |cell| cell.as_u64()).ok_or_else(malformed)?.to_le_bytes());
+        }
+        Ok(out)
     }
 
     /// Make `commit` the head, tagged with `block` as `arkiv-golemdb` tags the commit of a block.
@@ -373,21 +398,6 @@ impl Import<'_> {
         storage.bind_key(&mut tx, TAGS, ImmutableDataKey(block.0), ordinal).map_err(internal)?;
         storage.record_commit_range(&mut tx, TAGS, commit, ordinal..ordinal + 1).map_err(internal)?;
         tx.commit().map_err(internal)
-    }
-
-    /// The accounts among the records: `#recordKeys` names every record's key, and an account's is its address after
-    /// twelve zero bytes.
-    fn accounts(&self, survey: &Survey) -> Result<Vec<Address>, Failure> {
-        let mut accounts = Vec::new();
-        let mut rows = self.rows(survey.record_keys)?;
-        while let Some((key, _)) = rows.next()? {
-            if let Ok(name) = <[u8; 32]>::try_from(key.name().as_bytes())
-                && name[..12] == [0; 12]
-            {
-                accounts.push(Address::from_slice(&name[12..]));
-            }
-        }
-        Ok(accounts)
     }
 }
 

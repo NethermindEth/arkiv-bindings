@@ -944,9 +944,9 @@ fn text(bytes: &[u8]) -> Result<&str, (Status, String)> {
 
 /// Create in `dir`, which must be missing or empty, the store of `genesis` with the state in `file`, as the block
 /// `hash` (32 bytes) left it. The state is accepted only when the root computed from it is `state_root` (32 bytes):
-/// [`Status::BadInput`] means that the file is not that state. A `dir` that is not empty is left as it is. What another
-/// failure leaves does not open as a store, unless it came in the first step, before the state of genesis was cleared:
-/// then `dir` opens at genesis, as an empty one does.
+/// [`Status::BadInput`] means that the file is not that state, or is the state of genesis, where a new store is already.
+/// A `dir` that is not empty is left as it is. What another failure leaves does not open as a store, unless it came in
+/// the first step, before the state of genesis was cleared: then `dir` opens at genesis, as an empty one does.
 ///
 /// `control` is as for [`arkiv_export_state`], but the stop is seen between two batches of rows, which can take seconds
 /// while the store writes to the disk, and a row counts each time it is read and each time it is written.

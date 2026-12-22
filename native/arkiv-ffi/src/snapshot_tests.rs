@@ -12,6 +12,7 @@ use golemdb_merkle::{Keccak256Hasher, RootRef};
 use golemdb_storage::{MemoryStore, ReadCursor, ReadTransaction, Store as _, Table, WriteTransaction};
 use golemdb_storage_mdbx::MdbxStore;
 use std::collections::BTreeMap;
+use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicI64;
 
@@ -186,7 +187,12 @@ fn a_file_that_is_not_the_state_is_refused() {
         row.1 = CellValue::from_bytes(&[7; 128]).encoded_bytes().to_vec();
     };
     let another_root = "its root is";
-    let cases: [(&str, Vec<u8>, B256, &str); 16] = [
+    let scratch = Scratch::new();
+    let new = scratch.0.join("new");
+    drop(open(&new).unwrap());
+    let (genesis, genesis_root) = exported(&new, &scratch);
+    let cases: [(&str, Vec<u8>, B256, &str); 17] = [
+        ("the state of genesis", genesis, genesis_root, "genesis"),
         ("one flipped byte in a value", changed(&|rows| *rows[user].1.last_mut().unwrap() ^= 1), *root, another_root),
         ("one missing row", changed(&|rows| drop(rows.remove(user))), *root, another_root),
         ("one extra row", changed(&|rows| rows.push(([&u64::MAX.to_be_bytes()[..], b"x"].concat(), rows[user].1.clone()))), *root, another_root),
@@ -204,7 +210,6 @@ fn a_file_that_is_not_the_state_is_refused() {
         ("a key over the limit", patched(5, &u16::MAX.to_be_bytes()), *root, "over the limit"),
         ("a value over the limit", patched(first_value, &(128 * 1024 + 2u32).to_be_bytes()), *root, "over the limit"),
     ];
-    let scratch = Scratch::new();
     for (what, file, root, reason) in cases {
         let dir = scratch.0.join("store");
         let (status, message) = import(RABDI_GENESIS, &scratch.file("state", &file), &dir, *block, root, Control::default()).unwrap_err();
@@ -294,18 +299,47 @@ static LARGE: LazyLock<Large> = LazyLock::new(|| {
     }
 });
 
+const LARGE_BLOCK: B256 = B256::repeat_byte(9);
+
+/// Imports the large state from `file` into `dir`, and calls `then` with the value that stops it once `rows` rows are done.
+/// Returns what the import came to, and the rows it did.
+fn import_large(file: &Path, dir: &Path, rows: i64, then: impl FnOnce(&AtomicI64)) -> (Result<Vec<u8>, (Status, String)>, i64) {
+    let control = [AtomicI64::new(0), AtomicI64::new(0)];
+    std::thread::scope(|scope| {
+        let import = scope.spawn(|| import(RABDI_GENESIS, file, dir, LARGE_BLOCK, LARGE.root, Control::new(&control)));
+        while control[1].load(Ordering::Relaxed) < rows && !import.is_finished() {
+            std::thread::yield_now();
+        }
+        then(&control[0]);
+        (import.join().unwrap(), control[1].load(Ordering::Relaxed))
+    })
+}
+
+/// Where the row of the cell `record`, `name` goes on after its key in the large state's file.
+fn after_key(record: u64, name: &[u8]) -> usize {
+    let key = CellKey::new(record, CellNameRef::raw(name)).encode();
+    LARGE.file.windows(key.len()).position(|bytes| bytes == key).unwrap() + key.len()
+}
+
+fn overwrite(path: &Path, at: usize, bytes: &[u8]) {
+    std::fs::File::options().write(true).open(path).unwrap().write_all_at(bytes, at as u64).unwrap();
+}
+
 /// However many transactions and readings the state takes, the store holds exactly the rows that one batch of all its
-/// cells gives.
+/// cells gives. The file may change once its cells are read: what follows from them is not read from it again.
 #[test]
 fn a_large_state_is_built_as_in_one_batch() {
     let scratch = Scratch::new();
     let dir = scratch.0.join("store");
-    let block = B256::repeat_byte(9);
-    let control = [AtomicI64::new(0), AtomicI64::new(0)];
-    let output = import(RABDI_GENESIS, &scratch.file("state", &LARGE.file), &dir, block, LARGE.root, Control::new(&control)).unwrap();
-    assert!(control[1].load(Ordering::Relaxed) > 3 * rows_of(&LARGE.file).len() as i64, "the file was read several times");
+    let path = scratch.file("state", &LARGE.file);
+    // An attribute of the first record added. After three times the rows its cell is put, and many after it are not.
+    let value = after_key(1 << 20, b"one") + 4;
+    let rows = 3 * rows_of(&LARGE.file).len() as i64;
+    let (output, done) = import_large(&path, &dir, rows, |_| overwrite(&path, value, CellValue::from_u64(7).with_kind(CellKind::Attribute).unwrap().encoded_bytes()));
+    let output = output.unwrap();
+    assert!(done > rows, "the file changed meanwhile");
     assert!(accounts_of(&output).len() > LARGE.accounts);
-    assert_eq!(open(&dir).unwrap().head_and_tag().unwrap(), (LARGE.commit, block, LARGE.root, block));
+    assert_eq!(open(&dir).unwrap().head_and_tag().unwrap(), (LARGE.commit, LARGE_BLOCK, LARGE.root, LARGE_BLOCK));
 
     let store = MdbxStore::open(&dir).unwrap();
     let tx = store.begin_read().unwrap();
@@ -318,44 +352,46 @@ fn a_large_state_is_built_as_in_one_batch() {
     assert!(table(&tx, Table("Stale")).is_empty());
 }
 
-/// Stopped at any point of its work, the import says so, and what it leaves does not open; not even once the head is in
-/// place and only the accounts are left to read.
+/// The commit comes from the first reading of the file and the cells from later ones. When they do not belong together,
+/// the root is right all the same.
+#[test]
+fn a_file_that_first_names_another_commit_is_refused() {
+    let scratch = Scratch::new();
+    let (dir, path) = (scratch.0.join("store"), scratch.file("state", &LARGE.file));
+    let last = LARGE.commit - 1;
+    let name = after_key(system::ROOTS.id, &last.to_be_bytes()) - 8;
+    overwrite(&path, name, &(last + 1).to_be_bytes());
+    let (result, _) = import_large(&path, &dir, rows_of(&LARGE.file).len() as i64, |_| overwrite(&path, name, &last.to_be_bytes()));
+    assert_eq!(result.unwrap_err().0, Status::BadInput);
+    assert!(open(&dir).is_err());
+}
+
+/// Stopped at any point of its work, down to the last rows, the import says so, and what it leaves does not open.
 #[test]
 fn a_stopped_import_leaves_nothing_that_opens() {
-    let scratch = Scratch::new();
+    let scratch = &Scratch::new();
     let state = &scratch.file("state", &LARGE.file);
-    let run = |name: &str, stop_at: i64| {
-        let dir = scratch.0.join(name);
-        let control = [AtomicI64::new(0), AtomicI64::new(0)];
-        let (result, reached) = std::thread::scope(|scope| {
-            let import = scope.spawn(|| import(RABDI_GENESIS, state, &dir, B256::repeat_byte(9), LARGE.root, Control::new(&control)));
-            while !import.is_finished() {
-                if control[1].load(Ordering::Relaxed) >= stop_at {
-                    control[0].store(1, Ordering::Relaxed);
-                }
-                std::hint::spin_loop();
-            }
-            (import.join().unwrap(), control[1].load(Ordering::Relaxed))
-        });
-        (result, reached, dir)
-    };
-    let (complete, all, _) = run("complete", i64::MAX);
-    complete.unwrap();
-    let half_the_accounts = LARGE.accounts as i64 / 2;
+    let complete = scratch.0.join("complete");
+    let (result, all) = import_large(state, &complete, i64::MAX, |_| ());
+    result.unwrap();
+    let accounts = LARGE.accounts as i64;
+    let (early, late) = ([0, all / 5, all * 2 / 5, all * 3 / 5, all * 4 / 5], [all - accounts * 3 / 2, all - accounts / 2, all - 1, all]);
     std::thread::scope(|scope| {
-        for (at, stop_at) in [0, all / 5, all * 2 / 5, all * 3 / 5, all * 4 / 5, all - half_the_accounts].into_iter().enumerate() {
-            let run = &run;
+        for (at, stop_at) in early.into_iter().chain(late).enumerate() {
             scope.spawn(move || {
-                let (result, reached, dir) = run(&format!("stopped-{at}"), stop_at);
-                let (status, message) = result.unwrap_err();
+                let dir = scratch.0.join(format!("stopped-{at}"));
+                let (result, reached) = import_large(state, &dir, stop_at, |stop| stop.store(1, Ordering::Relaxed));
+                let Err((status, message)) = result else {
+                    // A late stop can come after the import's last look at it.
+                    return assert!(late.contains(&stop_at), "not stopped after {stop_at} of {all} rows");
+                };
                 assert_eq!(status, Status::Cancelled, "stopped after {stop_at} of {all} rows: {message}");
-                assert!((stop_at..all).contains(&reached), "stopped after {stop_at} of {all} rows, at {reached}");
+                assert!((stop_at..=all).contains(&reached), "stopped after {stop_at} of {all} rows, at {reached}");
                 assert!(open(&dir).is_err(), "stopped after {stop_at} of {all} rows, the directory opens as a store");
             });
         }
     });
 
     let control = [AtomicI64::new(1), AtomicI64::new(0)];
-    let complete = scratch.0.join("complete");
     assert_eq!(export(&complete, &scratch.0.join("out"), Control::new(&control)).unwrap_err().0, Status::Cancelled);
 }

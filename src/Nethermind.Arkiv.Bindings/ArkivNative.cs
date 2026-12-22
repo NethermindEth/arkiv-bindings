@@ -213,9 +213,9 @@ public static unsafe partial class ArkivNative
     /// store opens at the block <paramref name="blockHash"/>, whose header has <paramref name="stateRoot"/>.
     /// </summary>
     /// <remarks>
-    /// A file that is not that state fails with <see cref="ArkivStatus.BadInput"/>. A directory that is not empty is refused
-    /// and left as it is. What another failed import leaves can be deleted: it does not open as a store, or opens at
-    /// genesis when the import failed in its first step.
+    /// A file that is not that state fails with <see cref="ArkivStatus.BadInput"/>, and so does the state of genesis, where
+    /// a new store is already. A directory that is not empty is refused and left as it is. What another failed import
+    /// leaves can be deleted: it does not open as a store, or opens at genesis when the import failed in its first step.
     /// <paramref name="control"/> is as for <see cref="ExportState"/>, but the stop is seen between batches of rows, which
     /// can take seconds, and a row counts each time it is read and each time it is written.
     /// </remarks>

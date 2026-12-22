@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -103,12 +104,17 @@ public class ArkivNativeTests
     {
         RecordedBlock block = Blocks.First(static b => b.Senders.Length > 1);
         foreach (RecordedBlock parent in Blocks.TakeWhile(b => b != block)) Execute(parent);
-        IReadOnlyList<byte[]> parts = Rlp.Items(block.Rlp);
 
-        ulong session = ArkivNative.BuildBegin(_handle, parts[0]);
-        foreach ((byte[] transaction, byte[] sender) in Rlp.Items(parts[1]).Zip(block.Senders))
+        // In RLP the block, its header and its list of transactions each start with 0xf9 and a length of two bytes, and each
+        // of these transactions with 0xb8 and a length of one.
+        int at = 6 + BinaryPrimitives.ReadUInt16BigEndian(block.Rlp.AsSpan(4));
+        ulong session = ArkivNative.BuildBegin(_handle, block.Rlp.AsSpan(3..at));
+        at += 3;
+        foreach (byte[] sender in block.Senders)
         {
-            Assert.That(ArkivNative.BuildApply(session, Rlp.Transaction(transaction), sender)[0], Is.EqualTo(1));
+            int start = at + 2;
+            at = start + block.Rlp[at + 1];
+            Assert.That(ArkivNative.BuildApply(session, block.Rlp.AsSpan(start..at), sender)[0], Is.EqualTo(1));
         }
         Assert.That(StatusOf(() => ArkivNative.BuildApply(session, [0xc0], block.Senders[0])), Is.EqualTo(ArkivStatus.InvalidBlock), "refused, and the build goes on");
 
@@ -265,18 +271,17 @@ public class ArkivNativeTests
         throw new InvalidOperationException("no recorded block has such a result");
     }
 
-    /// <summary>The status of an empty call under <paramref name="block"/>'s number, time and gas limit.</summary>
+    /// <summary>The status of an empty call under <paramref name="block"/>'s number.</summary>
     private string? Call(RecordedBlock block, byte[]? heldBlockHash)
     {
-        IReadOnlyList<byte[]> header = Rlp.Items(Rlp.Items(block.Rlp)[0]);
-        ulong gasLimit = Rlp.UInt(header[9]);
+        const ulong gasLimit = 1_000_000;
         using JsonDocument result = JsonDocument.Parse(ArkivNative.Call(_handle, Commit, JsonSerializer.SerializeToUtf8Bytes(new
         {
             from = "0x" + new string('0', 40),
             to = "0x" + new string('1', 40),
             gas = gasLimit,
             blockNumber = block.Number,
-            timestamp = Rlp.UInt(header[11]),
+            timestamp = 0,
             baseFee = 0,
             blockGasLimit = gasLimit,
             heldBlockHash = heldBlockHash is null ? null : "0x" + Convert.ToHexStringLower(heldBlockHash),
@@ -284,8 +289,8 @@ public class ArkivNativeTests
         return result.RootElement.GetProperty("status").GetString();
     }
 
-    /// <summary>The hash of <paramref name="block"/>, as its child's header names it.</summary>
-    private static byte[] HashOf(RecordedBlock block) => Rlp.Payload(Rlp.Items(Rlp.Items(Blocks[block.Number].Rlp)[0])[0]);
+    /// <summary>The hash of <paramref name="block"/>, the first field of its child's header.</summary>
+    private static byte[] HashOf(RecordedBlock block) => Blocks[block.Number].Rlp[7..39];
 
     private static RecordedBlock[] LoadBlocks()
     {

@@ -91,7 +91,7 @@ impl Node {
         let evm_config = crate::evm_config(&self.spec, &self.store, seals.clone());
         let genesis_db = self.genesis_db.clone();
         let (commands, inbox) = mpsc::channel::<Command>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), (Status, String)>>();
         let worker = thread::Builder::new()
             .name("arkiv-build".into())
             .spawn(move || {
@@ -103,10 +103,10 @@ impl Node {
                 let mut state = State::builder().with_database(genesis_db).with_bundle_update().build();
                 let mut executor = match evm_config.executor_for_block(&mut state, &block) {
                     Ok(executor) => executor,
-                    Err(e) => return drop(ready_tx.send(Err(format!("{e}")))),
+                    Err(e) => match e {},
                 };
                 if let Err(e) = executor.apply_pre_execution_changes() {
-                    return drop(ready_tx.send(Err(format!("{e}"))));
+                    return drop(ready_tx.send(Err(crate::block_execution_error(e))));
                 }
                 let _ = ready_tx.send(Ok(()));
                 let mut taken: Vec<(Address, u64)> = Vec::new();
@@ -162,7 +162,7 @@ impl Node {
             .map_err(|e| (Status::Internal, format!("spawn the build thread: {e}")))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(BuildSession { commands, worker: Some(worker) }),
-            Ok(Err(e)) => Err((Status::InvalidBlock, e)),
+            Ok(Err(e)) => Err(e),
             Err(_) => Err((Status::Internal, "the build thread ended before starting".into())),
         }
     }

@@ -28,6 +28,10 @@ use reth_cli::chainspec::ChainSpecParser;
 
 use crate::{Node, Status};
 
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod tests;
+
 const MAGIC: [u8; 5] = *b"ARKS\x01";
 const BUFFER: usize = 1 << 20;
 
@@ -342,7 +346,8 @@ impl Import<'_> {
     /// Index the store's `attributes` under name and value, as a seal does, in the order of the index trie's leaves.
     fn put_index(&self, commit: u64, attributes: u64) -> Result<IndexRoot, Failure> {
         let mut root = RootRef::Empty;
-        let parts = attributes.div_ceil(SORTED_ROWS);
+        // The count comes from the file, which may have changed: the index is complete in any number of parts but none.
+        let parts = attributes.div_ceil(SORTED_ROWS).max(1);
         for part in 0..parts {
             let terms = self.terms(part, parts)?;
             let postings = terms.into_iter().flat_map(|((_, term), records)| records.into_iter().map(move |record_id| Ok(PostingChange::Add { term: term.clone(), record_id })));

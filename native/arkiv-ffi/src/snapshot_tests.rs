@@ -1,9 +1,9 @@
 //! The state file over Rabdi's recorded blocks: a store built from one goes on exactly as the store it came from, any
 //! other file is refused, and a failed or stopped import leaves nothing that opens.
 
-use super::snapshot::{Control, export, import};
-use super::tests::{RABDI_GENESIS, every_entity, rabdi_blocks};
-use super::*;
+use super::{Control, Import, export, import};
+use crate::tests::{RABDI_GENESIS, every_entity, rabdi_blocks};
+use crate::*;
 use arkiv_golemdb_state::accounts::{CELL_BALANCE, CELL_NONCE};
 use golemdb_branch::read_head_state;
 use golemdb_cells::{CellChange, CellKey, CellKind, CellNameRef, CellValue, Cells, reserved, system, tables as cell_tables};
@@ -400,6 +400,17 @@ fn a_file_that_first_names_another_commit_is_refused() {
     let (result, _) = import_large(&path, &dir, rows_of(&LARGE.file).len() as i64, |_| overwrite(&path, name, &last.to_be_bytes()));
     assert_eq!(result.unwrap_err().0, Status::BadInput);
     assert!(open(&dir).is_err());
+}
+
+/// The number of attributes comes from the file and the attributes from the store. A file that changed after its first
+/// reading can bring the number to zero.
+#[test]
+fn the_index_is_complete_whatever_the_number_of_attributes() {
+    let scratch = Scratch::new();
+    let file = std::fs::File::open(scratch.file("state", &LARGE.file)).unwrap();
+    let import = Import { store: MdbxStore::open(scratch.0.join("store")).unwrap(), file: &file, max_value: usize::MAX, control: Control::default() };
+    import.put_cells(&import.survey().unwrap()).unwrap();
+    assert_eq!(B256::from(import.put_index(LARGE.commit, 0).unwrap().hash(&Keccak256Hasher)), LARGE.index_root);
 }
 
 /// Stopped at any point of its work, down to the last rows, the import says so, and what it leaves does not open.

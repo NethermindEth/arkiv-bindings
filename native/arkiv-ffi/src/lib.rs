@@ -56,8 +56,6 @@ mod rpc;
 pub mod wire;
 
 #[cfg(test)]
-mod snapshot_tests;
-#[cfg(test)]
 mod status_tests;
 #[cfg(test)]
 mod tests;

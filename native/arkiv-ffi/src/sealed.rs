@@ -3,7 +3,7 @@
 //! The executor seals a block's branch inside `Evm::finish` and parks it in `BlockSeals`, which keeps the branch to
 //! itself. A sealed branch stays readable (`Store::seal`), so a block held uncommitted can still report the accounts
 //! and entities it wrote: this store forwards every call and remembers, per thread, the last branch sealed through
-//! it. Execution runs on the calling thread, so after a block executes that is its branch.
+//! it. A block executes on one thread, its caller's or the build's own, so afterwards that is its branch.
 
 use std::cell::Cell as ThreadCell;
 

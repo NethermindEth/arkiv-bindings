@@ -15,7 +15,6 @@ use arkiv_interfaces::entity::AttributeType;
 use arkiv_interfaces::query::{AnnotKey, AnnotVal, BuiltIn, Direction, OrderBy, Query, ValueRange};
 use arkiv_interfaces::store::Sort;
 use arkiv_reth_rpc::store_reads;
-use arkiv_reth_statemanager::{BlockSeals, ExecutionKey};
 use reth_ethereum::evm::revm::State;
 use reth_ethereum::primitives::{Recovered, SealedBlock};
 use reth_ethereum::{Block, TransactionSigned};
@@ -87,15 +86,13 @@ impl Node {
         if head_tag != header.parent_hash {
             return Err((Status::NotOnHead, format!("block {} builds on {}, the store's head is {head_tag}", header.number, header.parent_hash)));
         }
-        let seals = Arc::new(BlockSeals::new());
-        let evm_config = crate::evm_config(&self.spec, &self.store, seals.clone());
+        let evm_config = crate::evm_config(&self.spec, &self.store, Arc::default());
         let genesis_db = self.genesis_db.clone();
         let (commands, inbox) = mpsc::channel::<Command>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), (Status, String)>>();
         let worker = thread::Builder::new()
             .name("arkiv-build".into())
             .spawn(move || {
-                let height = header.number;
                 let block = SealedBlock::seal_slow(Block {
                     header,
                     body: reth_ethereum::BlockBody { transactions: vec![], ommers: vec![], withdrawals: Some(Default::default()) },
@@ -109,17 +106,12 @@ impl Node {
                     return drop(ready_tx.send(Err(crate::block_execution_error(e))));
                 }
                 let _ = ready_tx.send(Ok(()));
-                let mut taken: Vec<(Address, u64)> = Vec::new();
                 while let Ok(command) = inbox.recv() {
                     match command {
                         Command::Apply(tx, sender, reply) => {
-                            let nonce = alloy_consensus::Transaction::nonce(&*tx);
                             let outcome = executor.execute_transaction(Recovered::new_unchecked(*tx, sender));
                             let answer = match outcome {
-                                Ok(_) => {
-                                    taken.push((sender, nonce));
-                                    Ok(wire::Receipt::from(executor.receipts().last().expect("a receipt per transaction")))
-                                }
+                                Ok(_) => Ok(wire::Receipt::from(executor.receipts().last().expect("a receipt per transaction"))),
                                 Err(e) => Err(apply_error(e)),
                             };
                             let fatal = matches!(answer, Err((status, _)) if status != Status::InvalidBlock);
@@ -134,9 +126,9 @@ impl Node {
                                 Ok((evm, result)) => {
                                     // Seals the block's branch; nothing is committed.
                                     let _ = reth_ethereum::evm::primitives::Evm::finish(evm);
-                                    let key = ExecutionKey::new(height, taken.iter().map(|(s, n)| (s.into_array(), *n)).collect());
-                                    // Nothing charged leaves no seal and the parent's state as it was.
-                                    match seals.root_of(&key).map(B256::from).or(taken.is_empty().then_some(head_root)) {
+                                    // This thread runs only this build, so its last seal is the build's. Nothing charged
+                                    // leaves no seal and the parent's state as it was.
+                                    match crate::sealed::last_sealed().map(|(_, root)| B256::from(root)).or(result.receipts.is_empty().then_some(head_root)) {
                                         Some(root) => Ok(wire::BlockResult {
                                             state_root: root,
                                             gas_used: result.gas_used,

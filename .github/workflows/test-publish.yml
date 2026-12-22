@@ -1,5 +1,7 @@
 name: Test / Publish
 
+# There is no Windows job: Arkiv's reth fork does not build there.
+
 on:
   pull_request:
   push:
@@ -33,7 +35,6 @@ jobs:
           - { os: ubuntu-24.04-arm, rid: linux-arm64, file: libarkiv_ffi.so }
           - { os: macos-latest, rid: osx-arm64, file: libarkiv_ffi.dylib }
           - { os: macos-26-intel, rid: osx-x64, file: libarkiv_ffi.dylib }
-          # No Windows: Arkiv's reth fork (custom-golemdb-v2.7.0-v1.0.0) does not build there.
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
@@ -88,7 +89,6 @@ jobs:
           - { os: ubuntu-24.04-arm, rid: linux-arm64, file: libarkiv_ffi.so }
           - { os: macos-latest, rid: osx-arm64, file: libarkiv_ffi.dylib }
           - { os: macos-26-intel, rid: osx-x64, file: libarkiv_ffi.dylib }
-          # No Windows: Arkiv's reth fork (custom-golemdb-v2.7.0-v1.0.0) does not build there.
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out repository
@@ -97,20 +97,15 @@ jobs:
           lfs: true
 
       - name: Find the binary
-        id: binary
         run: |
-          if [ -s src/Nethermind.Arkiv.Bindings/runtimes/${{ matrix.rid }}/native/${{ matrix.file }} ]; then
-            echo "present=true" >> $GITHUB_OUTPUT
-          else
+          test -s src/Nethermind.Arkiv.Bindings/runtimes/${{ matrix.rid }}/native/${{ matrix.file }} || {
             echo "::error::no ${{ matrix.rid }} binary: run the build-arkiv-ffi workflow"; exit 1
-          fi
+          }
 
       - name: Set up .NET
-        if: steps.binary.outputs.present == 'true'
         uses: actions/setup-dotnet@v6
 
       - name: Test
-        if: steps.binary.outputs.present == 'true'
         working-directory: src/Nethermind.Arkiv.Bindings.Tests
         run: dotnet test -c release
 

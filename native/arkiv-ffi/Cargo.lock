@@ -1396,12 +1396,8 @@ version = "1.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
- "alloy-network",
  "alloy-primitives",
  "alloy-rlp",
- "alloy-rpc-types-engine",
- "alloy-rpc-types-eth",
- "alloy-signer-local",
  "alloy-sol-types",
  "arkiv-bindings",
  "arkiv-golemdb",

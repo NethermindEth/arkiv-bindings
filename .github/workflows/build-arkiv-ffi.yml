@@ -37,7 +37,6 @@ jobs:
           - { rid: linux-arm64, os: ubuntu-22.04-arm, file: libarkiv_ffi.so }
           - { rid: osx-arm64, os: macos-latest, file: libarkiv_ffi.dylib }
           - { rid: osx-x64, os: macos-26-intel, file: libarkiv_ffi.dylib }
-          # No Windows: Arkiv's reth fork (custom-golemdb-v2.7.0-v1.0.0) does not build there.
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'

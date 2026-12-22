@@ -13,7 +13,7 @@ namespace Nethermind.Arkiv.Native.Test;
 
 /// <summary>The bindings over Rabdi's genesis and its recorded blocks 1-700.</summary>
 [TestFixture, Parallelizable(ParallelScope.All), FixtureLifeCycle(LifeCycle.InstancePerTestCase)]
-public class ArkivNativeTests
+public unsafe class ArkivNativeTests
 {
     private const string GenesisHash = "a65a2b9e25129f0e8ccdf494dfd66ec744bdf400c806b832b1da86b0b939cbce";
     private const string GenesisRoot = "18f6f20576ca53378a20d9bf891eae550cdfdbc1473b05fe104e48f61720a9ec";
@@ -23,6 +23,8 @@ public class ArkivNativeTests
     private static readonly RecordedBlock[] Blocks = LoadBlocks();
 
     private ulong _handle;
+
+    private ulong Commit => BitConverter.ToUInt64(ArkivNative.Head(_handle));
 
     [SetUp]
     public void Open() => _handle = BitConverter.ToUInt64(ArkivNative.Open(Genesis, null));
@@ -81,14 +83,15 @@ public class ArkivNativeTests
         (byte[] address, byte[] balanceAndNonce) = result.Accounts[0];
         (byte[] key, string? json) = result.Entities.First(static e => e.Json is not null);
 
-        byte[] account = ArkivNative.Account(_handle, address);
+        byte[] account = ArkivNative.Account(_handle, Commit, address);
         using JsonDocument reported = JsonDocument.Parse(json!);
-        using JsonDocument read = JsonDocument.Parse(ArkivNative.Rpc(_handle, "arkiv_getEntity", $"[\"0x{Convert.ToHexStringLower(key)}\"]", block.Number));
+        using JsonDocument read = JsonDocument.Parse(ArkivNative.Rpc(_handle, Commit, "arkiv_getEntity", $"[\"0x{Convert.ToHexStringLower(key)}\"]", block.Number));
         using (Assert.EnterMultipleScope())
         {
             Assert.That(account, Is.EqualTo((byte[])[1, .. balanceAndNonce]));
             Assert.That(JsonElement.DeepEquals(read.RootElement.GetProperty("result"), reported.RootElement), Is.True, "the entity");
             Assert.That(Call(block, null), Is.EqualTo("success"));
+            Assert.That(StatusOf(() => ArkivNative.Account(_handle, Commit - 1, address)), Is.EqualTo(ArkivStatus.NotOnHead));
         }
     }
 
@@ -138,9 +141,11 @@ public class ArkivNativeTests
     {
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(() => ArkivNative.Account(_handle, new byte[length]), Throws.InstanceOf<ArgumentException>());
+            Assert.That(() => ArkivNative.Account(_handle, 0, new byte[length]), Throws.InstanceOf<ArgumentException>());
             Assert.That(() => ArkivNative.Adopt(_handle, new byte[length]), Throws.InstanceOf<ArgumentException>());
             Assert.That(() => ArkivNative.BuildApply(0, [], new byte[length]), Throws.InstanceOf<ArgumentException>());
+            Assert.That(() => ArkivNative.ImportState("", "", "", new byte[length], new byte[32], null), Throws.InstanceOf<ArgumentException>());
+            Assert.That(() => ArkivNative.ImportState("", "", "", new byte[32], new byte[length], null), Throws.InstanceOf<ArgumentException>());
         }
     }
 
@@ -173,7 +178,7 @@ public class ArkivNativeTests
     {
         IReadOnlyList<byte[]> header = Rlp.Items(Rlp.Items(block.Rlp)[0]);
         ulong gasLimit = Rlp.UInt(header[9]);
-        using JsonDocument result = JsonDocument.Parse(ArkivNative.Call(_handle, JsonSerializer.SerializeToUtf8Bytes(new
+        using JsonDocument result = JsonDocument.Parse(ArkivNative.Call(_handle, Commit, JsonSerializer.SerializeToUtf8Bytes(new
         {
             from = "0x" + new string('0', 40),
             to = "0x" + new string('1', 40),

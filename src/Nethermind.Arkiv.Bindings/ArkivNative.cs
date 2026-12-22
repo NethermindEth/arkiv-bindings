@@ -19,12 +19,14 @@ public enum ArkivStatus
     StateRootMismatch = 1,
     /// <summary>Arkiv refuses the block, or the transaction of a build.</summary>
     InvalidBlock = 2,
-    /// <summary>The block does not build on the store's head, or is not held over it.</summary>
+    /// <summary>The store's head is not the block's parent, or not the commit a read asks for.</summary>
     NotOnHead = 3,
     /// <summary>An argument is unusable, such as a closed handle.</summary>
     BadInput = 4,
     /// <summary>The library or its store failed, whatever the input.</summary>
     Internal = 5,
+    /// <summary>The caller stopped the work.</summary>
+    Cancelled = 6,
 }
 
 /// <summary>What <see cref="ArkivNative.ExecuteBlock"/> does with a block that reaches its header's state root.</summary>
@@ -51,7 +53,8 @@ public sealed class ArkivNativeException(ArkivStatus status, string message) : E
 /// <summary>Arkiv's block executor and its GolemDB store.</summary>
 /// <remarks>
 /// A call that fails throws <see cref="ArkivNativeException"/>. Integers in the byte layouts are little-endian unless
-/// stated otherwise. A commit, a hold and an adoption must not run beside another call on the same chain.
+/// stated otherwise. Blocks of one chain are executed and adopted one at a time; <see cref="Account"/>, <see cref="Call"/>
+/// and <see cref="Rpc"/> may run beside that, beside builds and beside each other.
 /// </remarks>
 public static unsafe partial class ArkivNative
 {
@@ -60,7 +63,7 @@ public static unsafe partial class ArkivNative
     private const int HashLength = 32;
 
     /// <summary>The version of the library's interface these bindings are written for.</summary>
-    internal const uint AbiVersion = 3;
+    internal const uint AbiVersion = 4;
 
     static ArkivNative() => AssemblyLoadContext.Default.ResolvingUnmanagedDll += OnResolvingUnmanagedDll;
 
@@ -132,43 +135,99 @@ public static unsafe partial class ArkivNative
         }
     }
 
-    /// <summary>Reads an account at the store's head.</summary>
+    /// <summary>
+    /// Reads an account at <paramref name="commit"/>, which has to be the store's head until the read ends
+    /// (<see cref="ArkivStatus.NotOnHead"/>).
+    /// </summary>
     /// <returns><c>exists (u8) | balance (32, big-endian) | nonce (u64)</c></returns>
-    public static byte[] Account(ulong handle, ReadOnlySpan<byte> address)
+    public static byte[] Account(ulong handle, ulong commit, ReadOnlySpan<byte> address)
     {
         ArgumentOutOfRangeException.ThrowIfNotEqual(address.Length, AddressLength);
         fixed (byte* a = address)
         {
-            int status = arkiv_account(handle, a, out byte* ptr, out nuint len);
+            int status = arkiv_account(handle, commit, a, out byte* ptr, out nuint len);
             return Take(status, ptr, len);
         }
     }
 
     /// <summary>
-    /// Runs a call at the store's head without committing it. The request is JSON: <c>from, to, data, value, gas,
-    /// gasPrice, nonce, blockNumber, timestamp, baseFee, blockGasLimit, beneficiary</c>, and <c>heldBlockHash</c> for a
-    /// call that is valid only while that block is held.
+    /// Runs a call at <paramref name="commit"/>, as <see cref="Account"/> reads, and commits nothing. The request is JSON:
+    /// <c>from, to, data, value, gas, gasPrice, nonce, blockNumber, timestamp, baseFee, blockGasLimit, beneficiary</c>, and
+    /// <c>heldBlockHash</c> for a call that is valid only while that block is held.
     /// </summary>
     /// <returns>JSON: <c>status</c> (<c>success</c>, <c>revert</c> or <c>halt</c>)<c>, gasUsed, output, error</c></returns>
-    public static byte[] Call(ulong handle, ReadOnlySpan<byte> requestJson)
+    public static byte[] Call(ulong handle, ulong commit, ReadOnlySpan<byte> requestJson)
     {
         fixed (byte* r = requestJson)
         {
-            int status = arkiv_call(handle, r, (nuint)requestJson.Length, out byte* ptr, out nuint len);
+            int status = arkiv_call(handle, commit, r, (nuint)requestJson.Length, out byte* ptr, out nuint len);
             return Take(status, ptr, len);
         }
     }
 
-    /// <summary>Answers an <c>arkiv_*</c> JSON-RPC method at the store's head, which is block <paramref name="headNumber"/>.</summary>
+    /// <summary>
+    /// Answers an <c>arkiv_*</c> JSON-RPC method at <paramref name="commit"/>, as <see cref="Account"/> reads;
+    /// <paramref name="headNumber"/> is the number of that commit's block.
+    /// </summary>
     /// <returns>JSON: <c>result</c> or <c>error</c></returns>
-    public static byte[] Rpc(ulong handle, string method, string parametersJson, ulong headNumber)
+    public static byte[] Rpc(ulong handle, ulong commit, string method, string parametersJson, ulong headNumber)
     {
         byte[] m = Encoding.UTF8.GetBytes(method);
         byte[] p = Encoding.UTF8.GetBytes(parametersJson);
         fixed (byte* mp = m)
         fixed (byte* pp = p)
         {
-            int status = arkiv_rpc(handle, mp, (nuint)m.Length, pp, (nuint)p.Length, headNumber, out byte* ptr, out nuint len);
+            int status = arkiv_rpc(handle, commit, mp, (nuint)m.Length, pp, (nuint)p.Length, headNumber, out byte* ptr, out nuint len);
+            return Take(status, ptr, len);
+        }
+    }
+
+    /// <summary>
+    /// Writes the state of a store to <paramref name="file"/>, which must not exist. <paramref name="directory"/> holds a
+    /// copy of the store's <c>mdbx.dat</c> that nothing has open.
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="control"/> is null or two values, both accessed atomically during the call: set the first to
+    /// stop the work (<see cref="ArkivStatus.Cancelled"/>), and read the rows done so far from the second.
+    /// </remarks>
+    /// <returns><c>commit (u64) | state root (32) | rows (u64) | bytes (u64)</c></returns>
+    public static byte[] ExportState(string directory, string file, long* control)
+    {
+        RequireVersion(arkiv_abi_version());
+        byte[] dir = Encoding.UTF8.GetBytes(directory);
+        byte[] target = Encoding.UTF8.GetBytes(file);
+        fixed (byte* d = dir)
+        fixed (byte* f = target)
+        {
+            int status = arkiv_export_state(d, (nuint)dir.Length, f, (nuint)target.Length, control, out byte* ptr, out nuint len);
+            return Take(status, ptr, len);
+        }
+    }
+
+    /// <summary>
+    /// Creates a store in <paramref name="directory"/>, missing or empty, from a file of <see cref="ExportState"/>. The
+    /// store opens at the block <paramref name="blockHash"/>, whose header has <paramref name="stateRoot"/>.
+    /// </summary>
+    /// <remarks>
+    /// A file that is not that state fails with <see cref="ArkivStatus.BadInput"/>. Delete the directory after any
+    /// failure. <paramref name="control"/> is as for <see cref="ExportState"/>.
+    /// </remarks>
+    /// <returns><c>commit (u64)</c>, then of each account: <c>address (20) | balance (32, big-endian) | nonce (u64)</c></returns>
+    public static byte[] ImportState(string genesisJson, string file, string directory, ReadOnlySpan<byte> blockHash, ReadOnlySpan<byte> stateRoot, long* control)
+    {
+        ArgumentOutOfRangeException.ThrowIfNotEqual(blockHash.Length, HashLength);
+        ArgumentOutOfRangeException.ThrowIfNotEqual(stateRoot.Length, HashLength);
+        RequireVersion(arkiv_abi_version());
+        byte[] genesis = Encoding.UTF8.GetBytes(genesisJson);
+        byte[] source = Encoding.UTF8.GetBytes(file);
+        byte[] dir = Encoding.UTF8.GetBytes(directory);
+        fixed (byte* g = genesis)
+        fixed (byte* f = source)
+        fixed (byte* d = dir)
+        fixed (byte* h = blockHash)
+        fixed (byte* r = stateRoot)
+        {
+            int status = arkiv_import_state(g, (nuint)genesis.Length, f, (nuint)source.Length, d, (nuint)dir.Length, h, r, control, out byte* ptr, out nuint len);
             return Take(status, ptr, len);
         }
     }
@@ -241,13 +300,19 @@ public static unsafe partial class ArkivNative
     private static partial int arkiv_adopt(ulong handle, byte* hash, out byte* outPtr, out nuint outLen);
 
     [LibraryImport(Library)]
-    private static partial int arkiv_account(ulong handle, byte* address, out byte* outPtr, out nuint outLen);
+    private static partial int arkiv_account(ulong handle, ulong commit, byte* address, out byte* outPtr, out nuint outLen);
 
     [LibraryImport(Library)]
-    private static partial int arkiv_call(ulong handle, byte* request, nuint requestLen, out byte* outPtr, out nuint outLen);
+    private static partial int arkiv_call(ulong handle, ulong commit, byte* request, nuint requestLen, out byte* outPtr, out nuint outLen);
 
     [LibraryImport(Library)]
-    private static partial int arkiv_rpc(ulong handle, byte* method, nuint methodLen, byte* parameters, nuint parametersLen, ulong headNumber, out byte* outPtr, out nuint outLen);
+    private static partial int arkiv_rpc(ulong handle, ulong commit, byte* method, nuint methodLen, byte* parameters, nuint parametersLen, ulong headNumber, out byte* outPtr, out nuint outLen);
+
+    [LibraryImport(Library)]
+    private static partial int arkiv_export_state(byte* dir, nuint dirLen, byte* file, nuint fileLen, long* control, out byte* outPtr, out nuint outLen);
+
+    [LibraryImport(Library)]
+    private static partial int arkiv_import_state(byte* genesis, nuint genesisLen, byte* file, nuint fileLen, byte* dir, nuint dirLen, byte* hash, byte* stateRoot, long* control, out byte* outPtr, out nuint outLen);
 
     [LibraryImport(Library)]
     private static partial int arkiv_purge_keys(ulong handle, ulong block, out byte* outPtr, out nuint outLen);

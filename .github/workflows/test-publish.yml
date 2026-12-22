@@ -132,12 +132,10 @@ jobs:
       - name: Check the binaries
         run: |
           runtimes=src/Nethermind.Arkiv.Bindings/runtimes
+          source=$(git rev-parse HEAD:native/arkiv-ffi)
           for f in linux-x64/native/libarkiv_ffi.so linux-arm64/native/libarkiv_ffi.so osx-arm64/native/libarkiv_ffi.dylib osx-x64/native/libarkiv_ffi.dylib; do
-            test -s $runtimes/$f || { echo "::error::$runtimes/$f is missing: run the build-arkiv-ffi workflow"; exit 1; }
+            grep -qF "$source" $runtimes/$f || { echo "::error::$runtimes/$f is missing or not built from native/arkiv-ffi $source: run the build-arkiv-ffi workflow"; exit 1; }
           done
-          built=$(cat $runtimes/SOURCE)
-          current=$(git rev-parse HEAD:native/arkiv-ffi)
-          [ "$built" = "$current" ] || { echo "::error::the binaries were built from native/arkiv-ffi $built, the source is now $current: run the build-arkiv-ffi workflow"; exit 1; }
 
       - name: Detect version
         id: version

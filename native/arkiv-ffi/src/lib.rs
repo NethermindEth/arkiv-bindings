@@ -666,6 +666,13 @@ pub extern "C" fn arkiv_abi_version() -> u32 {
     ABI_VERSION
 }
 
+/// The tree hash of the source a library to be released is built from. The publish job looks for it in the file.
+#[unsafe(no_mangle)]
+pub static ARKIV_FFI_SOURCE: &str = match option_env!("ARKIV_FFI_SOURCE") {
+    Some(hash) => hash,
+    None => "",
+};
+
 /// Open a chain from its genesis file (with `config.arkiv.golemdb`) over the GolemDB store in `dir` — created
 /// and seeded with genesis when empty. An empty `dir` opens an in-memory store. On success `out_ptr` holds
 /// `handle (8 bytes LE) ‖ genesis root (32) ‖ genesis hash (32)`.

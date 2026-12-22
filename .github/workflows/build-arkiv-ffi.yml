@@ -1,8 +1,8 @@
 name: Build libarkiv_ffi
 
 # Builds native/arkiv-ffi for every packaged platform and, on request, opens a pull request committing the binaries
-# under src/Nethermind.Arkiv.Bindings/runtimes (Git LFS) together with the tree hash of the source they were built
-# from, which the publish job checks. There is no Windows build: Arkiv's reth fork does not build there.
+# under src/Nethermind.Arkiv.Bindings/runtimes (Git LFS). Each carries the tree hash of its source, which the publish job
+# looks for. There is no Windows build: Arkiv's reth fork does not build there.
 
 on:
   workflow_dispatch:
@@ -49,7 +49,9 @@ jobs:
 
       - name: Build
         working-directory: native/arkiv-ffi
-        run: cargo build --release --locked
+        run: |
+          source=$(git rev-parse HEAD:native/arkiv-ffi)
+          ARKIV_FFI_SOURCE=$source cargo build --release --locked
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -89,7 +91,6 @@ jobs:
             mv -f "$dir"* $runtimes/$rid/native/
           done
           ls artifacts | paste -sd ' ' > built-rids
-          git rev-parse HEAD:native/arkiv-ffi > $runtimes/SOURCE
           rm -rf artifacts
 
       - name: Create a pull request
